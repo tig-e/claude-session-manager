@@ -1,37 +1,41 @@
-// Claude session manager: your Claude Code sessions in your own folders (up to five deep),
+// Claude Session Manager: your Claude Code sessions in your own folders (up to five deep),
 // each folder with its own colour and, optionally, a place on disk. Start a session in any
-// folder; it opens in its own tab. Clicking a session switches to its tab.
+// folder; it opens in its own tab, and clicking a session switches to that tab.
 //
-// Reads, per Claude config folder (settings.json "claudeConfigDirs"):
-//   jobs/<id>/state.json      background sessions (what agent view lists)
-//   sessions/<pid>.json       interactive sessions
-//   projects/<cwd>/<session>/subagents/*.meta.json   each session's subagents
-// Keeps the folders in shared("claude-sessions"):
-//   { folders: [{ id, name, parent, color, path, order }],
-//     assigned: { "job:<id>" | "sid:<sessionId>": folderId },
-//     pending: [{ name, folder, at }] }
+// Needs Claude Code with background sessions (`claude --bg`, `claude attach`). Unofficial:
+// Claude Code has no public API for sessions, so this reads its files and may need updating
+// when Claude Code changes.
+//
+// Reads, per Claude config folder (setting "claudeConfigDirs"):
+//   jobs/<id>/state.json                              background sessions (what agent view lists)
+//   sessions/<pid>.json                               interactive sessions
+//   projects/<cwd>/<session>/subagents/*.meta.json    each session's subagents
+// Keeps its state in shared("claude-session-manager"):
+//   folders   [{ id, name, parent, color, path, order }]
+//   assigned  { "job:<id>" | "sid:<sessionId>": folderId | "__unsorted__" }
+//   pending   [{ name, folder, at }]          sessions started here, not yet seen
+//   names     { key: name }                    names given here, until Claude has them
+//   renames   [{ key, name, at, tries, next }] /rename commands still to send
+//   recent    [path]                           recent start locations
+// Your settings: ~/.config/herdr-app/claude-session-manager.json (made by the gear button).
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Popup } from "gpui-base";
 import * as fs from "fs/promises";
-import { exec, hc, home, spaces, checking, terminals, agents, run, theme, shared, setShared, openOverlay, closeOverlay, props, window } from "herdr";
+import { exec, hc, home, appHome, pickFolder, spaces, checking, terminals, agents, run, theme, shared, setShared, openOverlay, closeOverlay, props, window } from "herdr";
 
-const KEY = "claude-sessions";
-const DIR = `${home()}/.config/herdr-app/mods/${KEY}`;
-const START = `${DIR}/start.sh`;
-// settings.json here holds the defaults and is replaced when the mod updates; your own
-// settings live in ~/.config/herdr-app/claude-sessions.json and win over it.
-const DEFAULTS_FILE = `${DIR}/settings.json`;
-const SETTINGS_FILE = `${home()}/.config/herdr-app/claude-sessions.json`;
+const KEY = "claude-session-manager";
+const START = `${appHome()}/mods/${KEY}/start.sh`;
+const SETTINGS_FILE = `${appHome()}/${KEY}.json`;
 const UNSORTED = "__unsorted__";
 const POLL_MS = 4000;
 const RANK = { blocked: 4, working: 3, done: 2, idle: 1 };
-const WHITE = "#ffffff";
 const NEUTRAL = "#7c8aa5";
 const GREEN = "#5fd35f";
 const YELLOW = "#ffc53d";
 const INDENT = 16;
 
+// Your settings file is laid over these.
 const DEFAULTS = {
   claudeConfigDirs: ["~/.claude"],
   defaultLocation: "~",
@@ -66,6 +70,8 @@ const mapStatus = (s) => {
   if (/done|complete|finish/.test(w)) return "done";
   return "idle";
 };
+const sleep = (ms) => exec("sleep", [String(ms / 1000)]).catch(() => {});
+const plural = (n, one, many) => (n === 1 ? one : many);
 const readJson = async (path) => {
   try { return JSON.parse(await fs.readFile(path, "utf8")); } catch { return null; }
 };
@@ -73,23 +79,21 @@ const list = async (dir) => {
   try { return await fs.readdir(dir); } catch { return []; }
 };
 
-// ---- settings: settings.json beside this file, over the defaults ----
+// ---- settings ----
 
 let SETTINGS = DEFAULTS;
 let SETTINGS_ERROR = null;
 async function loadSettings() {
-  const read = async (path) => {
-    let raw;
-    try { raw = await fs.readFile(path, "utf8"); } catch { return {}; }
-    return JSON.parse(raw);
-  };
-  let shipped = {}, own = {};
+  let own = {};
   SETTINGS_ERROR = null;
-  try { shipped = await read(DEFAULTS_FILE); } catch {}
-  try { own = await read(SETTINGS_FILE); } catch (e) {
-    SETTINGS_ERROR = `${shortPath(SETTINGS_FILE)} isn't valid JSON (${String(e.message ?? e).slice(0, 80)}); using the defaults.`;
+  try {
+    own = JSON.parse(await fs.readFile(SETTINGS_FILE, "utf8"));
+  } catch (e) {
+    // No file yet is fine; a broken one says so.
+    if (!(e instanceof SyntaxError)) own = {};
+    else SETTINGS_ERROR = `${shortPath(SETTINGS_FILE)} isn't valid JSON (${String(e.message).slice(0, 80)}); using the defaults.`;
   }
-  const s = { ...DEFAULTS, ...shipped, ...own };
+  const s = { ...DEFAULTS, ...own };
   if (!Array.isArray(s.claudeConfigDirs) || !s.claudeConfigDirs.length) s.claudeConfigDirs = DEFAULTS.claudeConfigDirs;
   s.colors = (Array.isArray(s.colors) ? s.colors : []).filter(isHex);
   if (!s.colors.length) s.colors = DEFAULTS.colors;
@@ -139,35 +143,35 @@ function folderOf(d, s) {
   return best;
 }
 
-// A session's name in this panel (Claude has no way to rename a running session from outside it).
+// The name shown here straight away, while /rename waits for the session to be idle.
 const renameSession = (key, name) => save((d) => {
   const names = { ...d.names };
   if (name) names[key] = name; else delete names[key];
   return { ...d, names };
 });
 // Renames waiting to be typed into their session as /rename.
-const queueRename = (key, name) => save((d) => ({ ...d, renames: [...d.renames.filter((r) => r.key !== key), { key, name, at: Date.now(), tries: 0 }] }));
+const queueRename = (key, name) => save((d) => ({
+  ...d,
+  renames: [...d.renames.filter((r) => r.key !== key), { key, name, at: Date.now(), tries: 0, next: 0 }],
+}));
+// Counts an attempt before it's made, and waits a while before the next, so a failing
+// or slow-to-land rename is never sent more than a few times.
+const noteRenameTry = (key) => save((d) => ({
+  ...d,
+  renames: d.renames.map((r) => (r.key === key ? { ...r, tries: (r.tries ?? 0) + 1, next: Date.now() + 15_000 } : r)),
+}));
 const finishRename = (key, keepName = false) => save((d) => {
   const names = { ...d.names };
   if (!keepName) delete names[key];
   return { ...d, names, renames: d.renames.filter((r) => r.key !== key) };
 });
-// The text after Claude's prompt mark (❯) on the last line that has one; null if there's none.
-const promptText = (screen) => {
-  const lines = String(screen ?? "").split("\n").slice(-60);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const m = /^\s*❯\s?(.*)$/.exec(lines[i]);
-    if (m) return m[1].trim();
-  }
-  return null;
-};
-const pause = (ms) => exec("sleep", [String(ms / 1000)]).catch(() => {});
-
+// Whether Claude's prompt (❯) is on screen, i.e. it's ready for input.
+const showsPrompt = (screen) => String(screen ?? "").split("\n").slice(-60).some((line) => /^\s*❯/.test(line));
 const addRecent = (path) => save((d) => ({ ...d, recent: [path, ...d.recent.filter((x) => x !== path)].slice(0, 8) }));
 
 // How many levels of folders hang below this one (0 for none).
 const heightOf = (d, id) => Math.max(0, ...childrenOf(d, id).map((c) => 1 + heightOf(d, c.id)));
-const isInside = (d, id, maybeParent) => { for (let x = byId(d, id); x; x = x.parent ? byId(d, x.parent) : null) if (x.id === maybeParent) return true; return false; };
+const isInside = (d, id, maybeParent) => ancestors(d, byId(d, id)).some((x) => x.id === maybeParent);
 // Where a dragged folder would land: { parent, index } among its new siblings, or null if it can't go there.
 function landing(d, id, target) {
   if (!target || target.invalid) return null;
@@ -189,7 +193,11 @@ const moveFolderTo = (id, target) => save((d) => {
   const sibs = childrenOf(d, at.parent).filter((x) => x.id !== id);
   sibs.splice(at.index, 0, f);
   const order = new Map(sibs.map((x, n) => [x.id, n]));
-  return { ...d, folders: d.folders.map((x) => (x.id === id ? { ...x, parent: at.parent, order: order.get(id) } : order.has(x.id) ? { ...x, order: order.get(x.id) } : x)) };
+  const folders = d.folders.map((x) => {
+    if (x.id === id) return { ...x, parent: at.parent, order: order.get(id) };
+    return order.has(x.id) ? { ...x, order: order.get(x.id) } : x;
+  });
+  return { ...d, folders };
 });
 
 const assign = (s, folder) => save((d) => ({ ...d, assigned: { ...d.assigned, [keyOf(s)]: folder ?? UNSORTED } }));
@@ -199,14 +207,11 @@ const upsertFolder = (f) => save((d) => {
   const order = Math.max(-1, ...childrenOf(d, f.parent ?? null).map((x) => x.order ?? 0)) + 1;
   return { ...d, folders: [...d.folders, { ...f, order }] };
 });
-// Removing a folder hands its subfolders and sessions to its parent.
+// Only an empty folder is removed (the menu offers nothing else); stale assignments go with it.
 const removeFolder = (id) => save((d) => {
-  const f = byId(d, id);
-  if (!f) return d;
-  const parent = f.parent ?? null;
-  const assigned = {};
-  for (const [k, v] of Object.entries(d.assigned)) assigned[k] = v === id ? (parent ?? UNSORTED) : v;
-  return { ...d, folders: d.folders.filter((x) => x.id !== id).map((x) => (x.parent === id ? { ...x, parent } : x)), assigned };
+  if (childrenOf(d, id).length) return d;
+  const assigned = Object.fromEntries(Object.entries(d.assigned).filter(([, v]) => v !== id));
+  return { ...d, folders: d.folders.filter((x) => x.id !== id), assigned };
 });
 
 // ---- sessions ----
@@ -234,17 +239,18 @@ async function loadSessions() {
       const j = await readJson(`${dir}/jobs/${id}/state.json`);
       if (!j?.sessionId) continue;
       const needs = typeof j.needs === "string" ? j.needs : j.needs ? "needs input" : null;
+      // tempo is what it's doing now; state stays "working" until the job ends.
+      const status = needs || j.tempo === "blocked" ? "blocked"
+        : j.tempo && j.tempo !== "active" && mapStatus(j.state) === "working" ? "idle"
+        : mapStatus(j.state);
       out.push({
         pid: null, sessionId: j.sessionId, configDir: dir, kind: "bg", jobId: id,
         name: j.name || (j.intent ?? id).slice(0, 60), derivedName: false,
-        // tempo is what it's doing now; state stays "working" until the job ends.
-        status: needs || j.tempo === "blocked" ? "blocked"
-          : j.tempo && j.tempo !== "active" && mapStatus(j.state) === "working" ? "idle"
-          : mapStatus(j.state),
-        detail: needs ?? j.detail ?? null, intent: j.intent ?? null,
+        status, detail: needs ?? j.detail ?? null, intent: j.intent ?? null,
         cwd: j.originCwd ?? j.cwd ?? null,
-        createdAt: time(j.createdAt), startedAt: time(j.updatedAt) || time(j.createdAt),
-        subs: await subagents(dir, j.sessionId, [j.cwd, j.originCwd]),
+        createdAt: time(j.createdAt), activeAt: time(j.updatedAt) || time(j.createdAt),
+        // Only running subagents are shown, and only a busy session has any.
+        subs: status === "working" || status === "blocked" ? await subagents(dir, j.sessionId, [j.cwd, j.originCwd]) : [],
       });
     }
     for (const f of await list(`${dir}/sessions`)) {
@@ -263,12 +269,13 @@ async function loadSessions() {
     } catch { live = new Set(); }
     for (const s of interactive) {
       if (!live.has(s.pid)) continue;
+      const status = mapStatus(s.status);
       out.push({
         pid: s.pid, sessionId: s.sessionId, configDir: s.configDir, kind: "interactive", jobId: null,
         name: s.name ?? s.sessionId.slice(0, 8), derivedName: s.nameSource === "derived",
-        status: mapStatus(s.status), detail: null, intent: null, cwd: s.cwd ?? null,
-        createdAt: s.startedAt ?? 0, startedAt: s.startedAt ?? 0,
-        subs: await subagents(s.configDir, s.sessionId, [s.cwd]),
+        status, detail: null, intent: null, cwd: s.cwd ?? null,
+        createdAt: time(s.startedAt), activeAt: time(s.startedAt),
+        subs: status === "working" || status === "blocked" ? await subagents(s.configDir, s.sessionId, [s.cwd]) : [],
       });
     }
   }
@@ -283,7 +290,7 @@ function settlePending(sessions) {
   const left = [];
   const assigned = { ...d.assigned };
   for (const p of d.pending) {
-    const s = sessions.find((x) => x.name === p.name && !assigned[keyOf(x)] && (x.createdAt || x.startedAt) >= p.at - 60_000);
+    const s = sessions.find((x) => x.name === p.name && !assigned[keyOf(x)] && (x.createdAt || x.activeAt) >= p.at - 60_000);
     if (s) assigned[keyOf(s)] = p.folder ?? UNSORTED;
     else if (now - p.at < 15 * 60_000) left.push(p);
   }
@@ -292,14 +299,13 @@ function settlePending(sessions) {
 
 // ---- the view ----
 
-export default class ClaudeSessions extends View {
+export default class ClaudeSessionManager extends View {
   init(_props, cx) {
     const p = props() ?? {};
     this.sessions = [];
     this.error = null;
     this.loaded = false;
-    if (p.menu) return this.refresh(cx);
-    if (p.pick || p.sessionMenu) return;
+    if (p.menu || p.pick || p.sessionMenu) return;
     if (p.folderDialog || p.sessionDialog || p.renameDialog) return this.initDialog(p, cx);
     this.drag = null;
     this.over = undefined;
@@ -398,18 +404,9 @@ export default class ClaudeSessions extends View {
 
   // The system folder picker (Finder on a Mac).
   browse(cx) {
-    const start = tidy(this.where || SETTINGS.defaultLocation);
-    const mac = window()?.platform === "macos";
     cx.spawn(async (cx) => {
-      let path = "";
-      try {
-        if (mac) {
-          const script = `POSIX path of (choose folder with prompt "Start the session in" default location (POSIX file ${JSON.stringify(start)}))`;
-          path = (await exec("osascript", ["-e", script])).stdout.trim();
-        } else {
-          path = (await exec("zenity", ["--file-selection", "--directory", `--filename=${start}/`])).stdout.trim();
-        }
-      } catch {}
+      let path = null;
+      try { path = await pickFolder({ prompt: "Start the session in" }); } catch {}
       if (!path) return;
       const text = shortPath(path.replace(/\/+$/, "") || "/");
       this.whereInput.set_value(text);
@@ -426,7 +423,7 @@ export default class ClaudeSessions extends View {
         await loadSettings();
         this.sessions = await loadSessions();
         settlePending(this.sessions);
-        if (!props()?.menu) this.processRenames().catch(() => { this.renaming = false; });
+        this.processRenames().catch(() => { this.renaming = false; });
         this.loaded = true;
         this.error = null;
       } catch (e) {
@@ -436,7 +433,8 @@ export default class ClaudeSessions extends View {
     });
   }
 
-  // Types /rename into the session, one at a time, only while it's idle with nothing typed.
+  // Types /rename into the session, one at a time, never while it's working. `hc send` itself
+  // waits for anything you've half-typed and won't type into a session that's asking you something.
   async processRenames() {
     if (this.renaming || checking()) return;
     const job = data().renames[0];
@@ -444,37 +442,41 @@ export default class ClaudeSessions extends View {
     const s = this.sessions.find((x) => keyOf(x) === job.key);
     if (!s || Date.now() - job.at > 30 * 60_000 || job.tries >= 3) return finishRename(job.key, Boolean(s));
     if (s.name === job.name) return finishRename(job.key);
-    const status = this.statusOf(s);
-    if (status === "working" || status === "blocked") return;
+    if (Date.now() < (job.next ?? 0)) return;
+    const look = this.snapshot();
+    if (this.statusOf(s, look) === "working") return;
+    const term = look.termByPid.get(s.pid) ?? look.termByJob.get(s.jobId);
+    if (!term && !(s.kind === "bg" && s.jobId)) return finishRename(job.key, true);
     this.renaming = true;
+    noteRenameTry(job.key);
     try {
-      const term = this.attached(s) ?? this.terminalOf(s);
-      const bump = () => save((d) => ({ ...d, renames: d.renames.map((r) => (r.key === job.key ? { ...r, tries: (r.tries ?? 0) + 1 } : r)) }));
-      if (term) {
-        // Open in a tab: type it there, unless something's half-typed.
-        const text = promptText((await hc(["read", term.address])).stdout);
-        if (text !== "") return;
-        await hc(["send", term.address, `/rename ${job.name}`]);
-        bump();
-      } else if (s.kind === "bg" && s.jobId) {
-        // Not open: a short-lived hidden terminal for it.
-        const r = await hc(["run", "--bg", "--json", "--rm", "--no-parent", "--name", `cs-rename-${s.jobId}`,
-          "--", "/bin/sh", START, "attach", s.configDir, SETTINGS.claudeCommand, s.jobId]);
-        const addr = JSON.parse(r.stdout).address;
-        try {
-          let ready = false;
-          for (let i = 0; i < 24 && !ready; i++) {
-            await pause(500);
-            ready = promptText((await hc(["read", addr])).stdout) === "";
-          }
-          if (ready) { await hc(["send", addr, `/rename ${job.name}`]); await pause(2500); }
-        } finally {
-          await hc(["kill", addr]).catch(() => {});
-        }
-        bump();
-      }
+      if (term) await this.renameInTab(term.address, job.name);
+      else await this.renameHidden(s, job.name);
     } finally {
       this.renaming = false;
+    }
+  }
+  // Open in a tab: type it there.
+  async renameInTab(address, name) {
+    await hc(["send", address, `/rename ${name}`]);
+  }
+  // Not open anywhere here: a short-lived hidden terminal attached to it.
+  async renameHidden(s, name) {
+    const r = await hc(["run", "--bg", "--json", "--rm", "--no-parent", "--name", `csm-rename-${s.jobId}`,
+      "--", "/bin/sh", START, "attach", s.configDir, SETTINGS.claudeCommand, s.jobId]);
+    const address = JSON.parse(r.stdout).address;
+    try {
+      let ready = false;
+      for (let i = 0; i < 24 && !ready; i++) {
+        await sleep(500);
+        ready = showsPrompt((await hc(["read", address])).stdout);
+      }
+      if (ready) {
+        await hc(["send", address, `/rename ${name}`]);
+        await sleep(2500);
+      }
+    } finally {
+      await hc(["kill", address]).catch(() => {});
     }
   }
 
@@ -485,42 +487,50 @@ export default class ClaudeSessions extends View {
 
   // ---- tabs ----
 
-  terminalOf(s) {
-    if (!s.pid) return null;
-    return terminals().find((t) => t.state === "live" && t.foreground?.pid === s.pid) ?? null;
-  }
-  tabOf(address) {
-    return terminals().find((t) => t.address === address)?.labels?.["herdr.tab"] ?? null;
-  }
-  attached(s) {
-    if (s.kind !== "bg" || !s.jobId) return null;
-    const all = terminals().filter((t) => {
-      if (t.state !== "live") return false;
-      const a = [...(t.argv ?? []), ...(t.foreground?.argv ?? [])];
-      const i = a.indexOf(s.jobId);
-      return i > 0 && (a[i - 1] === "attach" || a.join(" ").includes(`attach ${s.jobId}`));
-    });
-    return all.find((t) => t.labels?.["herdr.tab"]) ?? all[0] ?? null;
-  }
-  activeTab() {
+  // Who's open where, worked out once per render rather than per row.
+  snapshot() {
+    const live = terminals().filter((t) => t.state === "live");
+    const termByPid = new Map();
+    const termByJob = new Map();
+    const tabByAddress = new Map();
+    for (const t of live) {
+      const tab = t.labels?.["herdr.tab"] ?? null;
+      tabByAddress.set(t.address, tab);
+      if (t.foreground?.pid) termByPid.set(t.foreground.pid, t);
+      // A background session is open where something runs `claude attach <id>`, or start.sh's
+      // attach (`sh start.sh attach <config> <cmd> <id>`) before it hands over to Claude.
+      for (const argv of [t.foreground?.argv ?? [], t.argv ?? []]) {
+        const at = argv.indexOf("attach");
+        if (at < 0) continue;
+        const id = argv[at - 1] === START ? argv[at + 3] : argv[at + 1];
+        if (id && (!termByJob.has(id) || (tab && !tabByAddress.get(termByJob.get(id).address)))) termByJob.set(id, t);
+      }
+    }
+    const agentStatus = new Map(agents().map((a) => [a.address, a.status]));
     const space = spaces().find((sp) => sp.active);
-    return space?.tabs.find((tb) => tb.active)?.id ?? null;
+    const activeTab = space?.tabs.find((tb) => tb.active)?.id ?? null;
+    return { termByPid, termByJob, tabByAddress, agentStatus, activeTab };
+  }
+  // The terminal a session is open in, if any.
+  openIn(s, look) {
+    return (s.pid ? look.termByPid.get(s.pid) : null) ?? (s.jobId ? look.termByJob.get(s.jobId) : null) ?? null;
   }
   helper(args, name) {
     run("tab.new", { name, argv: ["/bin/sh", START, ...args], focus: true });
   }
 
   // Each session gets its own tab: switch to it, or open it the first time.
-  go(s, term) {
-    const open = term ?? this.attached(s);
+  go(s) {
+    const look = this.snapshot();
+    const open = this.openIn(s, look);
     if (open) {
-      const tab = this.tabOf(open.address);
+      const tab = look.tabByAddress.get(open.address);
       if (tab) run("tab.select", { id: tab });
       else run("terminal.keep", { terminal: open.address, place: "tab" });
       return;
     }
     if (s.kind !== "bg" || !s.jobId) return;
-    this.helper(["attach", s.configDir, SETTINGS.claudeCommand, s.jobId], this.title(s, null));
+    this.helper(["attach", s.configDir, SETTINGS.claudeCommand, s.jobId], this.title(s, null, data()));
   }
 
   // Opens your settings file in $EDITOR (nano if unset), first making it from the defaults.
@@ -529,16 +539,14 @@ export default class ClaudeSessions extends View {
       let there = false;
       try { there = await fs.exists(SETTINGS_FILE); } catch {}
       if (!there) {
-        let text = JSON.stringify(DEFAULTS, null, 2);
-        try { text = await fs.readFile(DEFAULTS_FILE, "utf8"); } catch {}
-        try { await fs.writeFile(SETTINGS_FILE, text); } catch {}
+        try { await fs.writeFile(SETTINGS_FILE, `${JSON.stringify(DEFAULTS, null, 2)}\n`); } catch {}
       }
-      run("tab.new", { name: "Claude sessions settings", argv: ["/bin/sh", "-c", 'exec ${EDITOR:-nano} "$1"', "sh", SETTINGS_FILE], focus: true });
+      run("tab.new", { name: "Claude Session Manager settings", argv: ["/bin/sh", "-c", 'exec ${EDITOR:-nano} "$1"', "sh", SETTINGS_FILE], focus: true });
     });
   }
 
-  title(s, term) {
-    const own = data().names[keyOf(s)];
+  title(s, term, d) {
+    const own = d.names[keyOf(s)];
     if (own) return own;
     if (!s.derivedName) return s.name;
     const t = clean(term?.title);
@@ -552,8 +560,8 @@ export default class ClaudeSessions extends View {
     openOverlay({ mod: KEY, kind: "dialog", width: 460, height: SETTINGS.askForLocation ? 340 : 250,
       props: { sessionDialog: true, folder: folder ?? null, location: f ? locationOf(d, f) : tidy(SETTINGS.defaultLocation) } });
   }
-  renameDialog(s) {
-    openOverlay({ mod: KEY, kind: "dialog", width: 420, height: 230, props: { renameDialog: true, key: keyOf(s), name: this.title(s, this.terminalOf(s)), original: s.name } });
+  renameDialog(key, name) {
+    openOverlay({ mod: KEY, kind: "dialog", width: 420, height: 230, props: { renameDialog: true, key, name } });
   }
   folderDialog(parent, id) {
     openOverlay({ mod: KEY, kind: "dialog", width: 460, height: 380, props: { folderDialog: true, parent: parent ?? null, id: id ?? null } });
@@ -580,16 +588,19 @@ export default class ClaudeSessions extends View {
       closeOverlay(p.overlay);
       return;
     }
+    if (this.busy) return;
     const where = tidy(SETTINGS.askForLocation ? this.where || p.location : p.location);
+    if (!where.startsWith("/")) { this.problem = "Use a full path, or one starting with ~/."; cx?.notify(); return; }
+    this.busy = true;
     cx.spawn(async (cx) => {
       let ok = false;
       try { ok = await fs.exists(where); } catch {}
-      if (!ok) { this.problem = `No folder at ${shortPath(where)}.`; cx.notify(); return; }
+      if (!ok) { this.busy = false; this.problem = `No folder at ${shortPath(where)}.`; cx.notify(); return; }
       save((d) => ({ ...d, pending: [...d.pending, { name, folder: p.folder ?? null, at: Date.now() }] }));
       addRecent(where);
       // Its own tab: Claude asks there whether to trust a new folder, then it opens.
-      this.helper(["new", configDirs()[0], SETTINGS.claudeCommand, SETTINGS.newSessionMode === "interactive" ? "interactive" : "background",
-        where, name, JSON.stringify(name)], name);
+      const mode = SETTINGS.newSessionMode === "interactive" ? "interactive" : "background";
+      this.helper(["new", configDirs()[0], SETTINGS.claudeCommand, mode, where, name, JSON.stringify(name)], name);
       closeOverlay(p.overlay);
     });
   }
@@ -609,18 +620,18 @@ export default class ClaudeSessions extends View {
     const inherited = parent ? colorOf(d, parent) : NEUTRAL;
     const swatch = (c, i) => div().id(`sw-${i}`).size(26).rounded(13).cursor_pointer().bg(c ?? inherited)
       .border_2().border_color(this.color === c ? t.foreground : "#00000000")
-      .when(!c, (el) => el.flex().items_center().justify_center().text_size(11).text_color(WHITE).child("–"))
+      .when(!c, (el) => el.flex().items_center().justify_center().text_size(11).text_color("#ffffff").child("–"))
       .tooltip(c ? c : parent ? "Same as parent" : "No colour")
       .on_click((_e, cx) => { this.color = c; cx.notify(); });
     const title = p.renameDialog ? "Rename session" : p.sessionDialog ? "New session" : editing ? "Edit folder" : parent ? `New folder in ${parent.name}` : "New folder";
     // The location box: a field, a Choose… button, and suggestions under it while it has the keyboard.
     const showList = this.whereFocus && this.suggest.length > 0;
-    const list = v_flex().id("where-list").w(p.folderDialog ? 312 : 312).p(4).rounded(9).border_1().border_color(t.border).bg(t.popover).shadow_md()
+    const list = v_flex().id("where-list").w(312).p(4).rounded(9).border_1().border_color(t.border).bg(t.popover).shadow_md()
       .children(this.suggest.map((sg, i) => h_flex().id(`sg-${i}`).h(30).px(8).gap(8).rounded(6).items_center().cursor_pointer()
         .when(i === this.hi, (el) => el.bg(t.selected))
         .hover((el) => el.bg(t.hover))
         .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.acceptSuggest(i, cx); })
-        .child(svg("mods/workspace-chrome/folder.svg").size(14).flex_none().text_color(t.muted))
+        .child(svg(`mods/${KEY}/folder.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().text_size(14).text_color(t.foreground).child(shortPath(sg.path)))
         .when(Boolean(sg.hint), (el) => el.child(div().flex_none().text_size(12.5).text_color(t.dim).child(sg.hint)))));
     const whereBox = h_flex().gap(8).items_center()
@@ -629,7 +640,7 @@ export default class ClaudeSessions extends View {
       .child(h_flex().id("browse").h(41).px(12).gap(6).flex_none().items_center().rounded(9).border_1().border_color(t.input).bg(t.raised)
         .text_size(14.4).text_color(t.foreground).cursor_pointer().hover((x) => x.bg(t.hover)).tooltip("Choose a folder")
         .on_click((_e, cx) => this.browse(cx))
-        .child(svg("mods/workspace-chrome/folder.svg").size(15)).child("Choose…"));
+        .child(svg(`mods/${KEY}/folder.svg`).size(15)).child("Choose…"));
     return v_flex().id("dialog").track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
@@ -665,23 +676,25 @@ export default class ClaudeSessions extends View {
         .child(button("dlg-ok", p.sessionDialog ? "Start" : editing || p.renameDialog ? "Save" : "Add", true, (_e, cx) => this.submit(cx))));
   }
 
-  // A folder's menu: ⋯ or right-click.
+  menuItem(t, p, id, text, action, danger = false) {
+    return h_flex().id(id).h(34).px(10).rounded(7).items_center().text_size(15)
+      .text_color(danger ? t.blocked : t.foreground).hover((el) => el.bg(t.hover)).cursor_pointer()
+      .on_click(() => { closeOverlay(p.overlay); action(); }).child(text);
+  }
+
+  // A folder's menu: … or right-click. Only an empty folder can be removed.
   renderMenu(t, p) {
     const d = data();
     const f = byId(d, p.menu);
     if (!f) return div();
     const deep = depthOf(d, f) + 1 >= SETTINGS.maxDepth;
-    const item = (id, text, action, danger = false) => h_flex().id(id).h(34).px(10).rounded(7).items_center().text_size(15)
-      .text_color(danger ? t.blocked : t.foreground).hover((el) => el.bg(t.hover)).cursor_pointer()
-      .on_click(() => { closeOverlay(p.overlay); action(); }).child(text);
-    // Only an empty folder can go, so nothing is ever removed by surprise.
-    const empty = this.loaded && !childrenOf(d, f.id).length && !this.sessions.some((s) => folderOf(d, s) === f.id);
+    const item = (...a) => this.menuItem(t, p, ...a);
     return v_flex().id("menu").w_full().p(5).bg(t.popover)
       .child(item("m-new", "New session", () => this.newSession(f.id)))
       .when(!deep, (el) => el.child(item("m-sub", "New subfolder", () => this.folderDialog(f.id))))
       .child(item("m-edit", "Edit name, colour, location…", () => this.folderDialog(null, f.id)))
       .child(div().h(1).my(4).bg(t.border))
-      .child(empty
+      .child(p.empty
         ? item("m-rm", "Remove folder", () => removeFolder(f.id), true)
         : h_flex().id("m-rm").h(34).px(10).rounded(7).items_center().text_size(15).text_color(t.dim)
           .tooltip("Move or finish everything in this folder first: only an empty folder can be removed")
@@ -691,15 +704,11 @@ export default class ClaudeSessions extends View {
   // A session's menu: … or right-click.
   renderSessionMenu(t, p) {
     const m = p.sessionMenu;
-    const item = (id, text, action) => h_flex().id(id).h(34).px(10).rounded(7).items_center().text_size(15)
-      .text_color(t.foreground).hover((el) => el.bg(t.hover)).cursor_pointer()
-      .on_click(() => { closeOverlay(p.overlay); action(); }).child(text);
     const n = data().folders.length + 2;
     return v_flex().id("smenu").w_full().p(5).bg(t.popover)
-      .child(item("sm-rename", "Rename…", () => openOverlay({ mod: KEY, kind: "dialog", width: 420, height: 230,
-        props: { renameDialog: true, key: m.key, name: m.name, original: m.original } })))
-      .child(item("sm-move", "Move to…", () => openOverlay({ mod: KEY, kind: "popup", width: 260, height: Math.min(520, 50 + n * 32),
-        props: { pick: { jobId: m.jobId, sessionId: m.sessionId, cwd: m.cwd } } })));
+      .child(this.menuItem(t, p, "sm-rename", "Rename…", () => this.renameDialog(m.key, m.name)))
+      .child(this.menuItem(t, p, "sm-move", "Move to…", () => openOverlay({ mod: KEY, kind: "popup", width: 260,
+        height: Math.min(520, 50 + n * 32), props: { pick: { jobId: m.jobId, sessionId: m.sessionId, cwd: m.cwd } } })));
   }
 
   // A session's "Move to" list.
@@ -735,12 +744,20 @@ export default class ClaudeSessions extends View {
     return div().w(16).flex_none().flex().justify_center()
       .child(div().size(size).rounded(size / 2).bg(status === "blocked" ? YELLOW : GREEN));
   }
-  statusOf(s, term = this.terminalOf(s)) {
-    const herdr = term ? agents().find((a) => a.address === term.address)?.status : null;
-    return herdr && RANK[herdr] > RANK[s.status] ? herdr : s.status;
+  // A folder's (or Unsorted's) roll-up: a spinner while anything works, and how many need you.
+  rollup(t, el, statuses) {
+    const waiting = statuses.filter((x) => x === "blocked").length;
+    return el
+      .when(statuses.includes("working"), (el) => el.child(this.dot(t, "working")))
+      .when(waiting > 0, (el) => el.child(h_flex().flex_none().gap(5).items_center().text_size(12.8).text_color(YELLOW)
+        .child(div().size(7).rounded(4).bg(YELLOW))
+        .child(`${waiting} ${plural(waiting, "needs", "need")} you`)));
   }
-  worst(members) {
-    return members.map((s) => this.statusOf(s)).sort((a, b) => (RANK[b] ?? 0) - (RANK[a] ?? 0))[0] ?? null;
+  // Claude's status, unless Herdr sees something more urgent in the session's terminal.
+  statusOf(s, look) {
+    const term = this.openIn(s, look);
+    const herdr = term ? look.agentStatus.get(term.address) : null;
+    return herdr && RANK[herdr] > RANK[s.status] ? herdr : s.status;
   }
   iconButton(t, id, icon, tip, action, size = 15) {
     return h_flex().id(id).size(26).flex_none().rounded(6).items_center().justify_center().text_color(t.foreground)
@@ -755,6 +772,9 @@ export default class ClaudeSessions extends View {
       cx.notify();
     });
   }
+
+  // ---- dragging ----
+
   // Where a drag would drop: { id: folder (null: top level / Unsorted), pos: into | before | after },
   // or { invalid } where a dragged folder can't go. Sessions only ever go into a folder.
   setOver(target, cx) {
@@ -769,84 +789,120 @@ export default class ClaudeSessions extends View {
     const id = next.pos === "into" ? next.id : null;
     if (id && this.folded.has(id)) {
       cx.timer.after(500, (cx) => {
-        if (this.drag?.moved && this.over?.id === id && this.over.pos === "into" && this.folded.has(id)) { this.toggle(this.folded, id, "folded"); cx.notify(); }
+        const still = this.drag?.moved && this.over?.id === id && this.over.pos === "into";
+        if (still && this.folded.has(id)) { this.toggle(this.folded, id, "folded"); cx.notify(); }
       });
     }
     cx.notify();
   }
   isOver(id, pos) {
-    return Boolean(this.drag?.moved) && Boolean(this.over) && !this.over.invalid && (this.over.id ?? null) === (id ?? null) && this.over.pos === pos;
+    const o = this.over;
+    return Boolean(this.drag?.moved) && Boolean(o) && !o.invalid && (o.id ?? null) === (id ?? null) && o.pos === pos;
   }
   target(el, folder) {
     return el.on_mouse_move((_e, cx) => this.setOver({ id: folder, pos: "into" }, cx));
   }
-  // The spine: one 16px column per level, a 1px line in that level's folder colour.
+  endDrag() {
+    this.drag = null;
+    this.over = undefined;
+    this.ptr = null;
+  }
+  // The label that follows the pointer: what's moving and where it will land.
+  dragLabel(t, d) {
+    const dr = this.drag;
+    const o = this.over;
+    const oName = o?.id ? byId(d, o.id)?.name : null;
+    const whereTo = !o ? null : o.invalid ? "can't go here"
+      : !o.id ? (dr.kind === "folder" ? "to the top level" : `to ${SETTINGS.unsortedName}`)
+      : o.pos === "before" ? `above ${oName}` : o.pos === "after" ? `below ${oName}` : `into ${oName}`;
+    const into = o && !o.invalid && o.pos === "into" && o.id ? byId(d, o.id) : null;
+    const color = o?.invalid ? t.blocked : into ? colorOf(d, into) : dr.color ?? NEUTRAL;
+    return h_flex().absolute().left(this.ptr.x + 14).top(this.ptr.y + 6).gap(6).items_center()
+      .px(8).py(4).rounded(7).border_1().border_color(color).bg(t.popover)
+      .text_size(14).text_color(t.foreground).shadow_md()
+      .child(dr.kind === "folder"
+        ? svg(`mods/${KEY}/folder.svg`).size(15).flex_none().text_color(dr.color ?? NEUTRAL)
+        : div().size(8).rounded(4).bg(color))
+      .child(dr.name)
+      .when(Boolean(whereTo), (el) => el.child(div().text_size(12.8).text_color(o?.invalid ? t.blocked : t.muted).child(whereTo)));
+  }
+
+  // ---- rows ----
+
+  // The spine: one 16px column per level, a 2px line in that level's folder colour.
   rails(colors) {
-    return colors.map((c, i) => div().w(INDENT).flex_none().self_stretch().flex().justify_center()
+    return colors.map((c) => div().w(INDENT).flex_none().self_stretch().flex().justify_center()
       .child(div().w(2).h_full().bg(tint(c, "a6") ?? NEUTRAL)));
   }
 
-  sessionRow(t, s, color, spine, folder) {
-    const term = this.terminalOf(s);
-    const status = this.statusOf(s, term);
-    const running = s.subs.filter((a) => !a.finished);
-    const shown = running;
-    const name = this.title(s, term);
+  sessionRow(t, v, s, color, spine, folder) {
+    const term = this.openIn(s, v.look);
+    const status = v.status.get(s);
+    const name = this.title(s, term, v.d);
     const key = keyOf(s);
     const lifted = this.drag?.moved && this.drag.kind === "session" && this.drag.key === key;
-    const open = term ?? this.attached(s);
-    const on = Boolean(open) && this.tabOf(open.address) === this.activeTab();
-    const dropHere = this.isOver(folder, "into");
+    const on = Boolean(term) && v.look.tabByAddress.get(term.address) === v.look.activeTab;
     const line = s.detail ?? (s.cwd && s.cwd !== home() ? shortPath(s.cwd) : null);
-    const tip = [s.cwd ? `Started in ${shortPath(s.cwd)}` : null, configDirs().length > 1 ? `Profile ${s.configDir.split("/").pop()}` : null].filter(Boolean).join("\n");
-    const pick = (_e, cx) => {
+    const tip = [
+      s.cwd ? `Started in ${shortPath(s.cwd)}` : null,
+      configDirs().length > 1 ? `Profile ${s.configDir.split("/").pop()}` : null,
+      "Double-click to rename",
+    ].filter(Boolean).join("\n");
+    const menu = (_e, cx) => {
       cx?.stop_propagation?.();
       openOverlay({ mod: KEY, kind: "popup", width: 200, height: 86,
-        props: { sessionMenu: { key, jobId: s.jobId, sessionId: s.sessionId, cwd: s.cwd, name, original: s.name } } });
+        props: { sessionMenu: { key, jobId: s.jobId, sessionId: s.sessionId, cwd: s.cwd, name } } });
     };
-    const sub = (a, i) => h_flex().w_full().h(24).items_center().children(this.rails(spine))
+    const sub = (a) => h_flex().w_full().h(24).items_center().children(this.rails(spine))
       .child(h_flex().flex_1().min_w(0).gap(6).items_center().pl(30).text_size(13.2)
-        .child(a.finished ? div().w(16).flex_none().flex().justify_center().child(div().size(6).rounded(3).bg(t.dim)) : this.dot(t, "working"))
+        .child(this.dot(t, "working"))
         .child(div().flex_none().text_color(t.muted).child(a.type))
-        .child(div().flex_1().min_w(0).truncate().text_color(a.finished ? t.dim : t.foreground).child(a.description)));
-    return this.target(v_flex().id(`sw-${key}`).w_full().when(Boolean(dropHere), (el) => el.bg(tint(color, "14") ?? t.hover)), folder)
-      .child(this.hovering(h_flex().id(`s-${key}`).w_full().h(46).items_center().rounded(7)
-        .when(!this.drag?.moved, (el) => el.hover((x) => x.bg(t.hover)))
-        .when(on, (el) => el.bg(t.selected))
-        .when(Boolean(lifted), (el) => el.opacity(0.4))
-        .cursor_pointer().tooltip([tip, "Double-click to rename"].filter(Boolean).join("\n"))
-        .on_mouse_down("left", (e) => { this.drag = { kind: "session", key, s, name, color, x: e.position.x, y: e.position.y, moved: false }; this.dragged = false; })
-        // Click opens it; double-click renames it.
-        .on_click((e, cx) => {
-          if (this.drag?.moved || this.dragged) return;
-          if (e.click_count >= 2) this.renameDialog(s); else this.go(s, term);
-          cx.notify();
-        })
-        .on_mouse_down("right", pick)
-        .children(this.rails(spine))
-        // The selection bar, in the folder's colour.
-        .child(div().w(2).h(28).flex_none().rounded(1).bg(on ? color : "#00000000"))
-        .child(h_flex().flex_1().min_w(0).h_full().pl(4).pr(8).gap(8).items_center()
-          .child(this.dot(t, status, 9))
-          .child(v_flex().flex_1().min_w(0)
-            .child(div().truncate().text_size(14.8).font_medium().text_color(t.foreground).child(name))
-            .when(Boolean(line), (el) => el.child(div().truncate().text_size(12.8).text_color(t.muted).child(line))))
-          .when(this.hover === `s-${key}` && !this.drag?.moved, (el) => el.child(this.iconButton(t, `sm-${key}`, `mods/${KEY}/more.svg`, "Rename, move to…", () => pick())))), `s-${key}`))
-      .children(shown.map(sub));
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(a.description)));
+    const row = h_flex().id(`s-${key}`).w_full().h(46).items_center().rounded(7)
+      .when(!this.drag?.moved, (el) => el.hover((x) => x.bg(t.hover)))
+      .when(on, (el) => el.bg(t.selected))
+      .when(Boolean(lifted), (el) => el.opacity(0.4))
+      .cursor_pointer().tooltip(tip)
+      .on_mouse_down("left", (e) => {
+        this.drag = { kind: "session", key, s, name, color, x: e.position.x, y: e.position.y, moved: false };
+        this.dragged = false;
+      })
+      // Click opens it; double-click renames it.
+      .on_click((e, cx) => {
+        if (this.drag?.moved || this.dragged) return;
+        if (e.click_count >= 2) this.renameDialog(key, name); else this.go(s);
+        cx.notify();
+      })
+      .on_mouse_down("right", menu)
+      .children(this.rails(spine))
+      // The selection bar, in the folder's colour.
+      .child(div().w(2).h(28).flex_none().rounded(1).bg(on ? color : "#00000000"))
+      .child(h_flex().flex_1().min_w(0).h_full().pl(4).pr(8).gap(8).items_center()
+        .child(this.dot(t, status, 9))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().truncate().text_size(14.8).font_medium().text_color(t.foreground).child(name))
+          .when(Boolean(line), (el) => el.child(div().truncate().text_size(12.8).text_color(t.muted).child(line))))
+        .when(this.hover === `s-${key}` && !this.drag?.moved, (el) => el
+          .child(this.iconButton(t, `sm-${key}`, `mods/${KEY}/more.svg`, "Rename, move to…", () => menu()))));
+    const wrap = v_flex().id(`sw-${key}`).w_full().when(this.isOver(folder, "into"), (el) => el.bg(tint(color, "14") ?? t.hover));
+    return this.target(wrap, folder)
+      .child(this.hovering(row, `s-${key}`))
+      .children(s.subs.filter((a) => !a.finished).map(sub));
   }
 
-  folderRow(t, d, f, spine, all, deep) {
+  folderRow(t, v, f, spine) {
+    const d = v.d;
     const color = colorOf(d, f);
     const folded = this.folded.has(f.id);
     const dragging = Boolean(this.drag?.moved);
-    const dropHere = this.isOver(f.id, "into");
     const lineAt = this.isOver(f.id, "before") ? "before" : this.isOver(f.id, "after") ? "after" : null;
     const lifted = dragging && this.drag.kind === "folder" && this.drag.id === f.id;
     const top = spine.length === 0;
     const hovered = this.hover === `f-${f.id}` && !dragging;
-    const waiting = all.filter((s) => this.statusOf(s) === "blocked").length;
-    const working = all.filter((s) => this.statusOf(s) === "working").length;
-    const menu = () => openOverlay({ mod: KEY, kind: "popup", width: 260, height: deep ? 170 : 204, props: { menu: f.id } });
+    const members = v.members.get(f.id) ?? [];
+    const deep = spine.length + 1 >= SETTINGS.maxDepth;
+    const empty = !members.length && !childrenOf(d, f.id).length;
+    const menu = () => openOverlay({ mod: KEY, kind: "popup", width: 260, height: deep ? 170 : 204, props: { menu: f.id, empty } });
     // While dragging: the top edge = above it; the rest = inside it. A closed folder's bottom edge
     // = below it (an open one's bottom edge is where its contents start, so that's inside too).
     const zone = (pos, el) => el.on_mouse_move((_e, cx) => this.setOver({ id: f.id, pos }, cx));
@@ -856,14 +912,21 @@ export default class ClaudeSessions extends View {
       .when(folded, (el) => el.child(zone("after", div().w_full().h(8).flex_none())));
     const line = (at) => div().absolute().h(2).rounded(1).bg(t.accent).left(spine.length * INDENT + 16).right(6)
       .when(at === "before", (el) => el.top(-1)).when(at === "after", (el) => el.bottom(-1));
-    return this.hovering(h_flex().id(`f-${f.id}`).relative().w_full().h(top ? 34 : 30).items_center().rounded(7)
+    const tip = [f.path ? `New sessions start in ${shortPath(tidy(f.path))}` : null, "Drag to move, double-click to edit"]
+      .filter(Boolean).join("\n");
+    const label = div().truncate().text_size(top ? 15.6 : 14.8).text_color(t.foreground).child(f.name)
+      .when(top, (el) => el.font_semibold()).when(!top, (el) => el.font_medium());
+    const row = h_flex().id(`f-${f.id}`).relative().w_full().h(top ? 34 : 30).items_center().rounded(7)
       .when(top, (el) => el.mt(10))
-      .when(dropHere, (el) => el.bg(tint(color, "33") ?? t.hover))
+      .when(this.isOver(f.id, "into"), (el) => el.bg(tint(color, "33") ?? t.hover))
       .when(Boolean(lifted), (el) => el.opacity(0.4))
       .when(!dragging, (el) => el.hover((x) => x.bg(t.hover)))
-      .cursor_pointer().tooltip([f.path ? `New sessions start in ${shortPath(tidy(f.path))}` : null, "Drag to move · double-click to edit"].filter(Boolean).join("\n"))
-      .on_mouse_down("left", (e) => { this.drag = { kind: "folder", id: f.id, name: f.name, color, x: e.position.x, y: e.position.y, moved: false }; this.dragged = false; })
-      // Click folds it; double-click edits it (the first click's fold is undone).
+      .cursor_pointer().tooltip(tip)
+      .on_mouse_down("left", (e) => {
+        this.drag = { kind: "folder", id: f.id, name: f.name, color, x: e.position.x, y: e.position.y, moved: false };
+        this.dragged = false;
+      })
+      // Click folds it; double-click edits it (the second click undoes the first one's fold).
       .on_click((e, cx) => {
         if (this.drag?.moved || this.dragged) return;
         this.toggle(this.folded, f.id, "folded");
@@ -875,22 +938,18 @@ export default class ClaudeSessions extends View {
       .child(div().w(INDENT).flex_none().flex().justify_center().text_color(t.muted)
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(13)))
       .child(svg(`mods/${KEY}/${folded ? "folder" : "folder-open"}.svg`).size(top ? 18 : 16).flex_none().text_color(color))
-      .child(h_flex().flex_1().min_w(0).pl(8).pr(4).gap(8).items_center()
-        .child(div().truncate().text_size(top ? 15.6 : 14.8).when(top, (el) => el.font_semibold()).when(!top, (el) => el.font_medium())
-          .text_color(t.foreground).child(f.name))
-        // What's going on inside, open or closed: a spinner while anything works, and how many need you.
-        .when(working > 0, (el) => el.child(this.dot(t, "working")))
-        .when(waiting > 0, (el) => el.child(h_flex().flex_none().gap(5).items_center().text_size(12.8).text_color(YELLOW)
-          .child(div().size(7).rounded(4).bg(YELLOW)).child(`${waiting} need${waiting === 1 ? "s" : ""} you`))))
+      .child(this.rollup(t, h_flex().flex_1().min_w(0).pl(8).pr(4).gap(8).items_center().child(label),
+        members.map((s) => v.status.get(s))))
       .when(hovered, (el) => el.child(h_flex().pr(4).gap(2)
         .child(this.iconButton(t, `fn-${f.id}`, "mods/workspace-chrome/plus.svg", "New session", () => this.newSession(f.id), 16))
         .child(this.iconButton(t, `fm-${f.id}`, `mods/${KEY}/more.svg`, "Folder options", menu))))
       .when(Boolean(lineAt), (el) => el.child(line(lineAt)))
-      .when(dragging && !lifted, (el) => el.child(zones)), `f-${f.id}`);
+      .when(dragging && !lifted, (el) => el.child(zones));
+    return this.hovering(row, `f-${f.id}`);
   }
 
   // An open folder with nothing in it: one quiet way in.
-  ghostRow(t, f, spine, color) {
+  ghostRow(t, f, spine) {
     return h_flex().id(`g-${f.id}`).w_full().h(30).items_center().rounded(7).cursor_pointer().text_color(t.dim)
       .hover((x) => x.bg(t.hover).text_color(t.foreground))
       .on_click(() => this.newSession(f.id))
@@ -901,6 +960,38 @@ export default class ClaudeSessions extends View {
         .child("New session"));
   }
 
+  // Unsorted: sessions in no folder. Always last.
+  unsortedRow(t, v, unsorted) {
+    const folded = this.folded.has(UNSORTED);
+    const dragging = Boolean(this.drag?.moved);
+    const hovered = this.hover === "unsorted" && !dragging;
+    const label = div().text_size(15.6).font_semibold().text_color(t.foreground).child(SETTINGS.unsortedName);
+    const row = h_flex().id("unsorted").w_full().h(34).items_center().rounded(7)
+      .when(this.isOver(null, "into"), (el) => el.bg(tint(NEUTRAL, "33")))
+      .when(!dragging, (el) => el.hover((x) => x.bg(t.hover))).cursor_pointer()
+      .on_click((_e, cx) => { if (this.dragged) return; this.toggle(this.folded, UNSORTED, "folded"); cx.notify(); })
+      .child(div().w(INDENT).flex_none().flex().justify_center().text_color(t.muted)
+        .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(13)))
+      .child(svg(`mods/${KEY}/tray.svg`).size(17).flex_none().text_color(t.muted))
+      .child(this.rollup(t, h_flex().flex_1().min_w(0).pl(8).gap(8).items_center().child(label),
+        unsorted.map((s) => v.status.get(s))))
+      .when(hovered, (el) => el.child(h_flex().pr(4)
+        .child(this.iconButton(t, "un-new", "mods/workspace-chrome/plus.svg", "New session", () => this.newSession(null), 16))));
+    return this.target(this.hovering(row, "unsorted"), null);
+  }
+
+  emptyState(t) {
+    return v_flex().mx(8).mt(12).p(12).gap(8).rounded(9).border_1().border_color(t.border)
+      .child(div().text_size(14.4).text_color(t.foreground).child("Sort your sessions into folders"))
+      .child(div().text_size(13.2).text_color(t.muted)
+        .child(`Folders can nest ${SETTINGS.maxDepth} deep and each gets a colour. Hover one to start a session in it.`))
+      .child(h_flex().id("empty-add").h(32).px(10).gap(6).items_center().rounded(7).bg(t.raised).cursor_pointer().self_start()
+        .hover((x) => x.bg(t.hover)).on_click(() => this.folderDialog(null))
+        .child(svg("mods/workspace-chrome/folder-plus.svg").size(15)).child(div().text_size(14).child("New folder")));
+  }
+
+  // ---- the panel ----
+
   render(cx) {
     const t = theme();
     const p = props() ?? {};
@@ -909,45 +1000,45 @@ export default class ClaudeSessions extends View {
     if (p.sessionMenu) return this.renderSessionMenu(t, p);
     if (p.folderDialog || p.sessionDialog || p.renameDialog) return this.renderDialog(t, p);
 
+    // Everything the rows need, worked out once.
     const d = data();
-    const order = (a, b) => (RANK[b.status] ?? 0) - (RANK[a.status] ?? 0) || b.startedAt - a.startedAt;
+    const look = this.snapshot();
+    const status = new Map(this.sessions.map((s) => [s, this.statusOf(s, look)]));
+    const order = (a, b) => (RANK[status.get(b)] ?? 0) - (RANK[status.get(a)] ?? 0) || b.activeAt - a.activeAt;
     const inFolder = new Map();
     for (const s of this.sessions) {
       const f = folderOf(d, s) ?? UNSORTED;
       if (!inFolder.has(f)) inFolder.set(f, []);
       inFolder.get(f).push(s);
     }
-    const under = (id) => [...(inFolder.get(id) ?? []), ...childrenOf(d, id).flatMap((c) => under(c.id))];
+    for (const list of inFolder.values()) list.sort(order);
+    // Every session at or below each folder, for its roll-up.
+    const members = new Map();
+    const gather = (id) => {
+      const all = [...(inFolder.get(id) ?? []), ...childrenOf(d, id).flatMap((c) => gather(c.id))];
+      members.set(id, all);
+      return all;
+    };
+    childrenOf(d, null).forEach((f) => gather(f.id));
+    const v = { d, look, status, members };
 
     // The tree, flattened into rows; `spine` is the colour of each level above.
     const rows = [];
     const walk = (parent, spine) => {
       for (const f of childrenOf(d, parent)) {
-        const color = colorOf(d, f);
-        rows.push(this.folderRow(t, d, f, spine, under(f.id), spine.length + 1 >= SETTINGS.maxDepth));
+        rows.push(this.folderRow(t, v, f, spine));
         if (this.folded.has(f.id)) continue;
+        const color = colorOf(d, f);
         const inner = [...spine, color];
-        const mine = (inFolder.get(f.id) ?? []).sort(order);
-        for (const s of mine) rows.push(this.sessionRow(t, s, color, inner, f.id));
+        const mine = inFolder.get(f.id) ?? [];
+        for (const s of mine) rows.push(this.sessionRow(t, v, s, color, inner, f.id));
         walk(f.id, inner);
-        if (!mine.length && !childrenOf(d, f.id).length) rows.push(this.ghostRow(t, f, inner, color));
+        if (!mine.length && !childrenOf(d, f.id).length) rows.push(this.ghostRow(t, f, inner));
       }
     };
     walk(null, []);
-
-    const unsorted = (inFolder.get(UNSORTED) ?? []).sort(order);
+    const unsorted = inFolder.get(UNSORTED) ?? [];
     const dragging = Boolean(this.drag?.moved);
-    const dropUnsorted = this.isOver(null, "into");
-    const o = this.over;
-    const oName = o?.id ? byId(d, o.id)?.name : null;
-    const whereTo = !dragging || !o ? null : o.invalid ? "can't go here"
-      : !o.id ? (this.drag.kind === "folder" ? "to the top level" : `to ${SETTINGS.unsortedName}`)
-      : o.pos === "before" ? `above ${oName}` : o.pos === "after" ? `below ${oName}` : `into ${oName}`;
-    const overFolder = this.over && !this.over.invalid && this.over.pos === "into" && this.over.id ? byId(d, this.over.id) : null;
-    const dragColor = !dragging ? NEUTRAL : this.over?.invalid ? t.blocked : overFolder ? colorOf(d, overFolder) : this.drag.color ?? NEUTRAL;
-    const unFolded = this.folded.has(UNSORTED);
-    const unHover = this.hover === "unsorted" && !dragging;
-    const unWaiting = unsorted.filter((s) => this.statusOf(s) === "blocked").length;
 
     return v_flex().id("root").relative().size_full().bg(t.chrome).text_color(t.foreground)
       .on_mouse_down("left", () => { this.dragged = false; })
@@ -974,46 +1065,18 @@ export default class ClaudeSessions extends View {
         cx.notify();
       })
       .child(h_flex().pl(14).pr(8).pt(10).pb(6).items_center().gap(2)
-        .child(div().flex_1().text_size(15.6).font_semibold().child("Claude sessions"))
+        .child(div().flex_1().text_size(15.6).font_semibold().child("Claude Session Manager"))
         .child(this.iconButton(t, "add-folder", "mods/workspace-chrome/folder-plus.svg", "New folder", () => this.folderDialog(null), 16))
         .child(this.iconButton(t, "settings", "mods/workspace-chrome/settings.svg", "Settings", (cx) => this.openSettings(cx), 15)))
-      .when(Boolean(SETTINGS_ERROR || this.error), (el) => el.child(div().px(14).pb(6).text_size(13.2).text_color(t.blocked).child(SETTINGS_ERROR ?? this.error)))
+      .when(Boolean(SETTINGS_ERROR || this.error), (el) => el
+        .child(div().px(14).pb(6).text_size(13.2).text_color(t.blocked).child(SETTINGS_ERROR ?? this.error)))
       .child(v_flex().id("list").flex_1().min_h(0).px(6).pb(12).overflow_y_scrollbar()
-        .when(this.loaded && d.folders.length === 0, (el) => el.child(v_flex().mx(8).mt(12).p(12).gap(8).rounded(9).border_1().border_color(t.border)
-          .child(div().text_size(14.4).text_color(t.foreground).child("Sort your sessions into folders"))
-          .child(div().text_size(13.2).text_color(t.muted).child("Folders can nest five deep and each gets a colour. Hover one to start a session in it."))
-          .child(h_flex().id("empty-add").h(32).px(10).gap(6).items_center().rounded(7).bg(t.raised).cursor_pointer().self_start()
-            .hover((x) => x.bg(t.hover)).on_click(() => this.folderDialog(null))
-            .child(svg("mods/workspace-chrome/folder-plus.svg").size(15)).child(div().text_size(14).child("New folder")))))
+        .when(this.loaded && d.folders.length === 0, (el) => el.child(this.emptyState(t)))
         .children(rows)
-        // Unsorted: sessions not in a folder. Always here.
         .child(div().h(1).mx(8).mt(14).mb(4).bg(t.border))
-        .child(this.target(this.hovering(h_flex().id("unsorted").w_full().h(34).items_center().rounded(7)
-          .when(dropUnsorted, (el) => el.bg(tint(NEUTRAL, "33")))
-          .when(!dragging, (el) => el.hover((x) => x.bg(t.hover))).cursor_pointer()
-          .on_click((_e, cx) => { if (this.dragged) return; this.toggle(this.folded, UNSORTED, "folded"); cx.notify(); })
-          .child(div().w(INDENT).flex_none().flex().justify_center().text_color(t.muted)
-            .child(svg(`mods/workspace-chrome/chevron-${unFolded ? "right" : "down"}.svg`).size(13)))
-          .child(svg(`mods/${KEY}/tray.svg`).size(17).flex_none().text_color(t.muted))
-          .child(h_flex().flex_1().min_w(0).pl(8).gap(8).items_center()
-            .child(div().text_size(15.6).font_semibold().text_color(t.foreground).child(SETTINGS.unsortedName))
-            .when(unsorted.some((s) => this.statusOf(s) === "working"), (el) => el.child(this.dot(t, "working")))
-            .when(unWaiting > 0, (el) => el.child(h_flex().gap(5).items_center().text_size(12.8).text_color(YELLOW)
-              .child(div().size(7).rounded(4).bg(YELLOW)).child(`${unWaiting} need${unWaiting === 1 ? "s" : ""} you`))))
-          .when(unHover, (el) => el.child(h_flex().pr(4).child(this.iconButton(t, "un-new", "mods/workspace-chrome/plus.svg", "New session", () => this.newSession(null), 16)))), "unsorted"), null))
-        .when(!unFolded, (el) => el.children(unsorted.map((s) => this.sessionRow(t, s, NEUTRAL, [NEUTRAL], null)))))
-      .when(dragging && Boolean(this.ptr), (el) => el.child(h_flex().absolute()
-        .left(this.ptr.x + 14).top(this.ptr.y + 6).gap(6).items_center()
-        .px(8).py(4).rounded(7).border_1().border_color(dragColor).bg(t.popover)
-        .text_size(14).text_color(t.foreground).shadow_md()
-        .child(this.drag.kind === "folder" ? svg(`mods/${KEY}/folder.svg`).size(15).flex_none().text_color(this.drag.color ?? NEUTRAL) : div().size(8).rounded(4).bg(dragColor))
-        .child(this.drag.name)
-        .when(Boolean(whereTo), (el) => el.child(div().text_size(12.8).text_color(this.over?.invalid ? t.blocked : t.muted).child(whereTo)))));
-  }
-
-  endDrag() {
-    this.drag = null;
-    this.over = undefined;
-    this.ptr = null;
+        .child(this.unsortedRow(t, v, unsorted))
+        .when(!this.folded.has(UNSORTED), (el) => el
+          .children(unsorted.map((s) => this.sessionRow(t, v, s, NEUTRAL, [NEUTRAL], null)))))
+      .when(dragging && Boolean(this.ptr), (el) => el.child(this.dragLabel(t, d)));
   }
 }

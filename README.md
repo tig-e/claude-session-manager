@@ -1,56 +1,100 @@
-# Claude sessions for Herdr
+<h1 align="center">Claude Session Manager</h1>
 
-A side panel for [Herdr](https://herdr.dev) that sorts your Claude Code sessions into your own colour-coded folders, up to five deep. Start a new session in any folder, see what's working and what needs you at a glance, and switch to a session with one click.
+<p align="center"><b>Your Claude Code sessions, sorted into your own folders.</b><br>
+A side panel for the <a href="https://herdr.dev">Herdr</a> app: colour-coded folders up to five deep, live status at a glance, and one click to any session.</p>
 
-![Claude sessions](preview.png)
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-3da8ff?style=for-the-badge&labelColor=000000" alt="MIT licence"></a>
+  <a href="https://herdr.dev/mods"><img src="https://img.shields.io/badge/herdr-mod-90f14b?style=for-the-badge&labelColor=000000" alt="Herdr mod"></a>
+  <img src="https://img.shields.io/badge/macOS%20%7C%20Linux-7c8aa5?style=for-the-badge&labelColor=000000" alt="macOS and Linux">
+</p>
 
-> **Unofficial.** This is a community mod. It isn't made, endorsed or supported by Anthropic or by Herdr.
+<p align="center"><img src="preview.png" width="440" alt="Claude Session Manager: folders for a checkout redesign, a mobile app and infrastructure, each with sessions showing working, waiting and done"></p>
 
-## What it does
+<p align="center"><i>The picture uses made-up folders and sessions.</i></p>
 
-- **Your own folders.** Nest them up to five deep and give each one a colour. Subfolders use their parent's colour unless you pick one. A thin line in the folder's colour runs down everything inside it, so you can see where a session belongs at any depth.
-- **Status you can scan.** Each session shows a spinner while it works, a yellow dot when it needs you and a green dot when it's idle or finished. Folders show the same: a spinner if anything inside is working, "1 needs you" if a session is waiting.
-- **Start a session anywhere.** Hover a folder and press **+**. You choose the name and where on disk it starts. The location box autocompletes as you type, and **Choose…** opens your system's folder picker. A folder can have its own location, and sessions started there are filed into it automatically.
-- **One tab per session.** Click a session to open it in its own Herdr tab, or switch to that tab if it's already open.
-- **Drag and drop.** Drag sessions between folders. Drag folders to reorder them or to move them in and out of other folders.
-- **Rename.** Double-click a session to rename it. The panel types `/rename` into the session once it's idle, so Claude and agent view get the new name too.
-- **Unsorted.** Sessions you start elsewhere, such as from agent view or a terminal, land here unless a folder's location claims them.
+> [!NOTE]
+> **Unofficial.** A community mod, not made, endorsed or supported by Anthropic or Herdr.
+
+## Features
+
+- **Your own folders.** Nest them up to five deep and give each a colour. A thin line in the folder's colour runs down everything inside it, so you can tell where a session belongs at any depth.
+- **Status you can scan.** A spinner while a session works, a yellow dot when it needs you, green when it's done. Folders roll it up: a spinner if anything inside is working, "1 needs you" if something is waiting.
+- **New sessions where they belong.** Press **+** on any folder, name the session and pick where it starts. The path box autocompletes, and **Choose…** opens your system's folder picker. Give a folder a location and sessions started there file themselves into it.
+- **One tab per session.** Click a session to open it in its own Herdr tab, or jump back to it if it's already open.
+- **Drag and drop.** Move sessions between folders. Reorder folders, or drop one into another.
+- **Rename for real.** Double-click a session to rename it. The panel sends `/rename` once the session is idle, so Claude and agent view get the new name too.
+
+## Requirements
+
+- The [Herdr app](https://herdr.dev) on macOS or Linux.
+- [Claude Code](https://claude.com/claude-code), with `claude` on your `PATH` (or in `~/.local/bin`).
 
 ## Install
 
-Ask the agent in your Herdr window to add `herdr.dev/mods/jtighe123/claude-sessions`. Or copy `mods/claude-sessions` into `~/.config/herdr-app/mods/`. Herdr docks it on the right the first time it sees it.
+With the Herdr app open, ask its agent to *add the mod at herdr.dev/mods/jtighe123/claude-session-manager*.
 
-You need:
+Or by hand:
 
-- Herdr, and Claude Code (`claude`) installed.
-- macOS or Linux. Windows isn't supported.
-- On Linux, `zenity` for the **Choose…** folder picker. Typing a path works without it.
+```sh
+git clone https://github.com/jtighe123/claude-session-manager
+cp -R claude-session-manager/mods/claude-session-manager ~/.config/herdr-app/mods/
+```
+
+Herdr docks the panel on the right the first time it sees it. **Claude Session Manager** in the command palette opens it in a window too.
+
+To remove it, delete `~/.config/herdr-app/mods/claude-session-manager`.
+
+## Using it
+
+| Do this | To |
+| --- | --- |
+| Folder-plus button at the top | Make a folder |
+| Hover a folder, press **+** | Start a session in it |
+| Hover a folder, press **…** (or right-click it) | New subfolder, edit, remove |
+| Double-click a folder | Edit its name, colour and location |
+| Click a session | Open its tab |
+| Double-click a session | Rename it |
+| Right-click a session (or **…**) | Rename, or move it to another folder |
+| Drag a session onto a folder | Move it there |
+| Drag a folder onto the middle of another | Put it inside |
+| Drag a folder onto the top edge of another | Put it above |
+| In the path box: <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Tab</kbd>, <kbd>Enter</kbd> | Pick a suggestion, accept it, start the session |
+
+A folder can only be removed once it's empty, so nothing ever disappears by accident. Sessions you start elsewhere land in **Unsorted**.
 
 ## Settings
 
-Press the gear at the top of the panel. It opens `~/.config/herdr-app/claude-sessions.json` in your `$EDITOR`, creating it from the defaults first. Your file lives outside the mod's folder, so updating the mod never overwrites it. Changes apply within a few seconds.
+The gear at the top opens `~/.config/herdr-app/claude-session-manager.json` in your `$EDITOR`. It lives outside the mod's folder, so updating the mod never overwrites it. Changes apply within a few seconds.
 
 | Setting | Default | What it does |
-|---|---|---|
-| `claudeConfigDirs` | `["~/.claude"]` | The Claude Code config folders to read. List several if you use more than one profile (`CLAUDE_CONFIG_DIR`). New sessions use the first. |
-| `defaultLocation` | `"~"` | Where new sessions start unless the folder sets its own location. |
-| `askForLocation` | `true` | Show the start-location box when you start a session. |
-| `newSessionMode` | `"background"` | `background` starts a background session, which shows in agent view. `interactive` starts a normal session in the tab. |
+| --- | --- | --- |
+| `claudeConfigDirs` | `["~/.claude"]` | The Claude Code config folders to read. List several if you use more than one (`CLAUDE_CONFIG_DIR`). New sessions use the first. |
+| `defaultLocation` | `"~"` | Where new sessions start, unless their folder has a location. |
+| `askForLocation` | `true` | Ask where to start each new session. |
+| `newSessionMode` | `"background"` | `background`: a background session, also shown in agent view. `interactive`: a normal session in its tab. |
 | `claudeCommand` | `"claude"` | The command that runs Claude Code. |
-| `maxDepth` | `5` | How deep folders can nest, from 1 to 5. |
-| `unsortedName` | `"Unsorted"` | What the list of unfiled sessions is called. |
-| `colors` | 9 colours | The colours offered for folders, as `#rrggbb`. |
+| `maxDepth` | `5` | How deep folders can nest, 1 to 5. |
+| `unsortedName` | `"Unsorted"` | The name for sessions in no folder. |
+| `colors` | 9 colours | The folder colours on offer, as `#rrggbb`. |
 
-## Good to know
+<details>
+<summary><b>Questions</b></summary>
 
-- **It depends on Claude Code's internals.** Claude Code has no public API for listing sessions, so the panel reads Claude Code's own files, mainly `jobs/*/state.json` and `sessions/*.json` in each config folder. It also relies on `claude --bg`, `claude attach` and the `❯` prompt mark. Any of these can change in a Claude Code update without notice, and the panel may then show sessions wrongly or not at all. If it breaks after an update, please open an issue.
-- **What it runs.** `ps` to see which interactive sessions are alive, and `osascript` (macOS) or `zenity` (Linux) for **Choose…**. It uses Herdr's `hc` to rename and to open sessions. It also runs Claude Code through its own `start.sh`.
-- **What it reads.** Your Claude Code config folders, and the folders it lists in the location box. It only writes its own settings file and Herdr's shared mod state.
-- **Trust prompts.** Claude Code asks whether to trust a folder the first time a session starts there. It asks every time for your home folder. The prompt appears in the new tab, and the panel never answers it for you.
-- **One place at a time.** A background session can only be open in one terminal. Opening it from the panel moves it away from anywhere else it's open.
-- **Renaming a session that isn't open in a tab.** The panel briefly opens a hidden terminal for the session, types `/rename`, then closes it. If you're viewing that session somewhere else at that moment, such as inside agent view, it moves away from that view.
-- **Your folders are Herdr state.** They're kept in Herdr's shared mod state, so they survive restarts and mod updates.
+- **Does it send anything anywhere?** No. It makes no network requests. Everything stays on your machine.
+- **What does it run and read?**
+  - It runs `ps` to see which interactive sessions are alive.
+  - It uses Herdr's `hc` to open tabs and send `/rename`, and runs Claude Code through its own `start.sh`.
+  - It reads your Claude Code config folders and the folders the path box lists.
+  - It writes only its settings file and Herdr's mod state.
+- **Why does Claude ask whether to trust the folder?** Claude Code asks the first time a session starts in a folder, and every time for your home folder. The question appears in the new tab, and the panel never answers it for you.
+- **Will a Claude Code update break it?** It might. Claude Code has no public API for listing sessions, so the panel reads Claude Code's own files (`jobs/*/state.json`, `sessions/*.json`) and relies on `claude --bg`, `claude attach` and the `❯` prompt. If an update breaks it, please open an issue.
+- **Why did a session jump out of another window?** A background session can only be open in one place. Opening it from the panel moves it there. Renaming a session that has no tab briefly opens it out of sight to send `/rename`.
+- **Where are my folders kept?** In Herdr's mod state, so they survive restarts and updates.
+- **Windows?** Not yet: it relies on `sh` and Unix paths.
 
-## Licence
+</details>
 
-MIT
+## More
+
+[Recipe](RECIPE.md): the brief to build it from scratch · MIT ([licence](LICENSE)) · Not affiliated with Anthropic or Herdr.

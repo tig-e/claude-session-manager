@@ -1,0 +1,15 @@
+{
+  "place": "right",
+  "size": 440,
+  "title": "Claude Session Manager",
+  "palette": [
+    {
+      "title": "Claude Session Manager",
+      "command": "mod.open",
+      "args": {
+        "name": "claude-session-manager"
+      },
+      "words": "claude session manager agents folders"
+    }
+  ]
+}
