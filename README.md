@@ -36,12 +36,12 @@ A side panel for the <a href="https://herdr.dev">Herdr</a> app: colour-coded fol
 
 ## Install
 
-With the Herdr app open, ask its agent to *add the mod at herdr.dev/mods/jtighe123/claude-session-manager*.
+With the Herdr app open, ask its agent to *add the mod at herdr.dev/mods/tig-e/claude-session-manager*.
 
 Or by hand:
 
 ```sh
-git clone https://github.com/jtighe123/claude-session-manager
+git clone https://github.com/tig-e/claude-session-manager
 cp -R claude-session-manager/mods/claude-session-manager ~/.config/herdr-app/mods/
 ```
 
