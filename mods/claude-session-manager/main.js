@@ -20,6 +20,7 @@
 //   recent    [path]                           recent start locations
 //   unread    { key: true }                    finished while you were elsewhere
 //   gone      { key: time }                    just removed here, hidden until Claude's files catch up
+//   removing  [{ key, m, discard, at }]        removals the panel is still carrying out
 // Your settings: ~/.config/herdr-app/claude-session-manager.json (made by the gear button).
 
 import { View, div, svg } from "gpui-kit";
@@ -118,6 +119,7 @@ function data() {
     renames: Array.isArray(d.renames) ? d.renames : [],
     unread: d.unread && typeof d.unread === "object" ? d.unread : {},
     gone: d.gone && typeof d.gone === "object" ? d.gone : {},
+    removing: Array.isArray(d.removing) ? d.removing : [],
   };
 }
 const save = (fn) => setShared(KEY, fn(data()));
@@ -183,8 +185,21 @@ const forgetSession = (key) => save((d) => {
   const now = Date.now();
   const gone = Object.fromEntries(Object.entries(d.gone).filter(([, at]) => now - at < 60_000));
   return { ...d, assigned: drop(d.assigned), names: drop(d.names), unread: drop(d.unread),
-    renames: d.renames.filter((r) => r.key !== key), gone: { ...gone, [key]: now } };
+    renames: d.renames.filter((r) => r.key !== key), gone: { ...gone, [key]: now },
+    removing: d.removing.filter((r) => r.key !== key) };
 });
+// Remove pressed: hidden at once, carried out by the panel (see processRemovals).
+const queueRemove = (m, discard) => save((d) => ({ ...d,
+  gone: { ...d.gone, [m.key]: Date.now() },
+  removing: [...d.removing.filter((r) => r.key !== m.key), { key: m.key, m, discard: discard ?? null, at: Date.now() }] }));
+// Claude kept it: shown again.
+const unqueueRemove = (key) => save((d) => {
+  const gone = { ...d.gone };
+  delete gone[key];
+  return { ...d, gone, removing: d.removing.filter((r) => r.key !== key) };
+});
+// Hidden while being removed, and for a minute after, until Claude's files catch up.
+const hidden = (d, s) => d.removing.some((r) => r.key === keyOf(s)) || Date.now() - (d.gone[keyOf(s)] ?? 0) < 60_000;
 const addRecent = (path) => save((d) => ({ ...d, recent: [path, ...d.recent.filter((x) => x !== path)].slice(0, 8) }));
 
 // How many levels of folders hang below this one (0 for none).
@@ -340,7 +355,8 @@ export default class ClaudeSessionManager extends View {
     this.error = null;
     this.loaded = false;
     if (p.menu || p.pick || p.sessionMenu) return;
-    if (p.removeDialog) { this.handle = cx.focus_handle(); return; }
+    // Reopened by the panel when Claude kept the session: why, and what it offers.
+    if (p.removeDialog) { this.handle = cx.focus_handle(); this.problem = p.problem ?? null; this.discard = p.discard ?? null; return; }
     if (p.folderDialog || p.sessionDialog || p.renameDialog) return this.initDialog(p, cx);
     this.drag = null;
     this.over = undefined;
@@ -467,8 +483,8 @@ export default class ClaudeSessionManager extends View {
     cx.spawn(async (cx) => {
       try {
         await loadSettings();
-        const gone = data().gone;
-        this.sessions = (await loadSessions()).filter((s) => !(Date.now() - (gone[keyOf(s)] ?? 0) < 60_000));
+        const d = data();
+        this.sessions = (await loadSessions()).filter((s) => !hidden(d, s));
         settlePending(this.sessions);
         if (!props()?.menu) this.noteFinished();
         this.processRenames().catch(() => { this.renaming = false; });
@@ -840,8 +856,9 @@ export default class ClaudeSessionManager extends View {
     if (m.kind === "bg" && m.jobId) {
       const r = await exec("/bin/sh", [START, "remove", m.configDir, SETTINGS.claudeCommand, m.jobId,
         ...(discard ? ["--discard-unpushed", discard] : [])], { timeout: 30_000 });
-      if (r.code !== 0) {
-        const said = `${r.stdout}\n${r.stderr}`;
+      const said = `${r.stdout}\n${r.stderr}`;
+      // Already off Claude's list (say, removed twice): done.
+      if (r.code !== 0 && !/No session matching/.test(said)) {
         const n = said.match(/(\d+) unpushed commits?/)?.[1];
         const e = new Error(n
           ? `Kept: its worktree has ${n} commit${n === "1" ? "" : "s"} on no remote. Push ${n === "1" ? "it" : "them"} first, or discard and remove.`
@@ -855,6 +872,29 @@ export default class ClaudeSessionManager extends View {
     forgetSession(m.key);
   }
 
+  // Carries out queued removals, each once. If Claude keeps one, it's shown again and its
+  // dialog reopens saying why (with "Discard and remove" when Claude offers that).
+  processRemovals(d, cx) {
+    if (checking() || !d.removing.length) return;
+    if (!this.removingNow) this.removingNow = new Set();
+    for (const r of d.removing) {
+      if (this.removingNow.has(r.key)) continue;
+      this.removingNow.add(r.key);
+      cx.spawn(async (cx) => {
+        try {
+          await this.removeSession(r.m, r.discard);
+        } catch (e) {
+          unqueueRemove(r.key);
+          openOverlay({ mod: KEY, kind: "dialog", width: 440, height: 182,
+            props: { removeDialog: { ...r.m, status: null }, problem: String(e?.message ?? e), discard: e?.discard ?? null } });
+        } finally {
+          this.removingNow.delete(r.key);
+        }
+        cx.notify();
+      });
+    }
+  }
+
   renderRemove(t, p) {
     const m = p.removeDialog;
     const button = (id, text, danger, action) => h_flex().id(id).h(38).px(14).items_center().rounded(8)
@@ -862,25 +902,8 @@ export default class ClaudeSessionManager extends View {
       .text_color(danger ? "#ffffff" : t.foreground).text_size(15).cursor_pointer()
       .when(!this.busy, (el) => el.hover((s) => s.opacity(0.88)).on_click(action)).when(Boolean(this.busy), (el) => el.opacity(0.6))
       .child(text);
-    const remove = (_e, cx) => {
-      if (this.busy) return;
-      const discard = this.discard;
-      this.busy = true;
-      this.problem = null;
-      this.discard = null;
-      cx.notify();
-      cx.spawn(async (cx) => {
-        try {
-          await this.removeSession(m, discard);
-          closeOverlay(p.overlay);
-        } catch (e) {
-          this.busy = false;
-          this.problem = String(e?.message ?? e);
-          this.discard = e?.discard ?? null;
-          cx.notify();
-        }
-      });
-    };
+    // Closes at once; the panel does the slow part (stopping it, deleting its worktree).
+    const remove = () => { queueRemove(m, this.discard); closeOverlay(p.overlay); };
     const what = m.kind === "bg"
       ? "Its tab closes and it's taken off Claude's list. The conversation is kept: claude --resume can reopen it."
       : "Claude is ended in its terminal. The conversation is kept: claude --resume can reopen it.";
@@ -896,7 +919,7 @@ export default class ClaudeSessionManager extends View {
       .child(div().flex_1().min_h(18))
       .child(h_flex().gap(8).justify_end()
         .child(button("rm-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
-        .child(button("rm-ok", this.busy ? "Removing…" : this.discard ? "Discard and remove" : "Remove", true, remove)));
+        .child(button("rm-ok", this.discard ? "Discard and remove" : "Remove", true, remove)));
   }
 
   // A session's "Move to" list.
@@ -1245,7 +1268,8 @@ export default class ClaudeSessionManager extends View {
     const look = this.snapshot();
     // A session removed in its dialog vanishes at once (the remove re-renders every mod),
     // not at the next refresh.
-    this.sessions = this.sessions.filter((s) => !(Date.now() - (d.gone[keyOf(s)] ?? 0) < 60_000));
+    this.sessions = this.sessions.filter((s) => !hidden(d, s));
+    this.processRemovals(d, cx);
     const status = new Map(this.sessions.map((s) => [s, this.statusOf(s, look)]));
     const inFolder = this.inOrder(d, status).byFolder;
     // Every session at or below each folder, for its roll-up.
