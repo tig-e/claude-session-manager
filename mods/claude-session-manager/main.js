@@ -824,7 +824,8 @@ export default class ClaudeSessionManager extends View {
       .child(this.menuItem(t, p, "sm-move", "Move to…", () => openOverlay({ mod: KEY, kind: "popup", width: 260,
         height: Math.min(520, 50 + n * 32), props: { pick: { jobId: m.jobId, sessionId: m.sessionId, cwd: m.cwd } } })))
       .child(div().h(1).my(4).bg(t.border))
-      .child(this.menuItem(t, p, "sm-remove", "Remove session…", () => openOverlay({ mod: KEY, kind: "dialog", width: 440, height: 236,
+      .child(this.menuItem(t, p, "sm-remove", "Remove session…", () => openOverlay({ mod: KEY, kind: "dialog", width: 440,
+        height: m.status === "working" ? 210 : 182,
         props: { removeDialog: m } }), true));
   }
 
@@ -869,13 +870,17 @@ export default class ClaudeSessionManager extends View {
     const what = m.kind === "bg"
       ? "Its tab closes and it's taken off Claude's list. The conversation is kept: claude --resume can reopen it."
       : "Claude is ended in its terminal. The conversation is kept: claude --resume can reopen it.";
-    return v_flex().id("remove").track_focus(this.handle).w_full().p(18).bg(t.popover).text_color(t.foreground)
+    // Fills the dialog, buttons at the foot, so no bare strip shows below them. A failure takes
+    // the explanation's place: the dialog's height is fixed when it opens.
+    return v_flex().id("remove").track_focus(this.handle).size_full().p(18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); } })
       .child(div().text_size(18).font_semibold().truncate().child(`Remove “${m.name}”?`))
       .when(m.status === "working", (el) => el.child(div().pt(8).text_size(14.4).text_color(YELLOW).child("It's working right now: this stops it.")))
-      .child(div().pt(8).text_size(14.4).text_color(t.muted).child(what))
-      .when(Boolean(this.problem), (el) => el.child(div().pt(8).text_size(13.8).text_color(t.blocked).child(this.problem)))
-      .child(h_flex().pt(18).gap(8).justify_end()
+      .child(this.problem
+        ? div().pt(8).text_size(13.8).text_color(t.blocked).child(this.problem)
+        : div().pt(8).text_size(14.4).text_color(t.muted).child(what))
+      .child(div().flex_1().min_h(18))
+      .child(h_flex().gap(8).justify_end()
         .child(button("rm-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
         .child(button("rm-ok", this.busy ? "Removing…" : "Remove", true, remove)));
   }
@@ -1134,7 +1139,12 @@ export default class ClaudeSessionManager extends View {
     const label = div().truncate().text_size(top ? 15.6 : 14.8).text_color(t.foreground).child(f.name)
       .when(top, (el) => el.font_semibold()).when(!top, (el) => el.font_medium());
     const row = h_flex().id(`f-${f.id}`).relative().w_full().h(top ? 34 : 30).items_center().rounded(7)
-      .when(top, (el) => el.mt(10))
+      // Space above a top-level folder only where the one before it is open: closed ones sit close.
+      .when(top, (el) => {
+        const roots = childrenOf(d, null);
+        const prev = roots[roots.findIndex((x) => x.id === f.id) - 1];
+        return el.mt(prev && !this.folded.has(prev.id) ? 10 : 2);
+      })
       .when(this.isOver(f.id, "into"), (el) => el.bg(tint(color, "33") ?? t.hover))
       .when(Boolean(lifted), (el) => el.opacity(0.4))
       .when(!dragging, (el) => el.hover((x) => x.bg(t.hover)))
@@ -1219,6 +1229,9 @@ export default class ClaudeSessionManager extends View {
     // Everything the rows need, worked out once.
     const d = data();
     const look = this.snapshot();
+    // A session removed in its dialog vanishes at once (the remove re-renders every mod),
+    // not at the next refresh.
+    this.sessions = this.sessions.filter((s) => !(Date.now() - (d.gone[keyOf(s)] ?? 0) < 60_000));
     const status = new Map(this.sessions.map((s) => [s, this.statusOf(s, look)]));
     const inFolder = this.inOrder(d, status).byFolder;
     // Every session at or below each folder, for its roll-up.
