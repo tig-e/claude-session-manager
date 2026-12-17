@@ -733,8 +733,8 @@ export default class ClaudeSessionManager extends View {
 
   // ---- the panel ----
   // Quiet rows, neutral text; a folder's colour is its icon and a thin spine down the left of
-  // everything inside it. Actions show on hover (and on right-click); collapsed folders say only
-  // what needs you.
+  // everything inside it. Actions show on hover (and on right-click). Only a closed folder shows a
+  // roll-up, so each session's status shows once: on its own row, or on the closed folder hiding it.
 
   dot(t, status, size = 8) {
     // Braille frames read crisp at any rate; a turning svg is capped near 30 fps.
@@ -744,7 +744,8 @@ export default class ClaudeSessionManager extends View {
     return div().w(16).flex_none().flex().justify_center()
       .child(div().size(size).rounded(size / 2).bg(status === "blocked" ? YELLOW : GREEN));
   }
-  // A folder's (or Unsorted's) roll-up: a spinner while anything works, and how many need you.
+  // A closed folder's (or Unsorted's) roll-up of everything inside it, subfolders included: a
+  // spinner while anything works, and how many need you. Pass no statuses for an open one.
   rollup(t, el, statuses) {
     const waiting = statuses.filter((x) => x === "blocked").length;
     return el
@@ -939,7 +940,7 @@ export default class ClaudeSessionManager extends View {
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(13)))
       .child(svg(`mods/${KEY}/${folded ? "folder" : "folder-open"}.svg`).size(top ? 18 : 16).flex_none().text_color(color))
       .child(this.rollup(t, h_flex().flex_1().min_w(0).pl(8).pr(4).gap(8).items_center().child(label),
-        members.map((s) => v.status.get(s))))
+        folded ? members.map((s) => v.status.get(s)) : []))
       .when(hovered, (el) => el.child(h_flex().pr(4).gap(2)
         .child(this.iconButton(t, `fn-${f.id}`, "mods/workspace-chrome/plus.svg", "New session", () => this.newSession(f.id), 16))
         .child(this.iconButton(t, `fm-${f.id}`, `mods/${KEY}/more.svg`, "Folder options", menu))))
@@ -974,7 +975,7 @@ export default class ClaudeSessionManager extends View {
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(13)))
       .child(svg(`mods/${KEY}/tray.svg`).size(17).flex_none().text_color(t.muted))
       .child(this.rollup(t, h_flex().flex_1().min_w(0).pl(8).gap(8).items_center().child(label),
-        unsorted.map((s) => v.status.get(s))))
+        folded ? unsorted.map((s) => v.status.get(s)) : []))
       .when(hovered, (el) => el.child(h_flex().pr(4)
         .child(this.iconButton(t, "un-new", "mods/workspace-chrome/plus.svg", "New session", () => this.newSession(null), 16))));
     return this.target(this.hovering(row, "unsorted"), null);

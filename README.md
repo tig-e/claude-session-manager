@@ -9,7 +9,7 @@ A side panel for the <a href="https://herdr.dev">Herdr</a> app: colour-coded fol
   <img src="https://img.shields.io/badge/macOS%20%7C%20Linux-7c8aa5?style=for-the-badge&labelColor=000000" alt="macOS and Linux">
 </p>
 
-<p align="center"><img src="preview.png" width="440" alt="Claude Session Manager: folders for a checkout redesign, a mobile app and infrastructure, each with sessions showing working, waiting and done"></p>
+<p align="center"><img src="preview.png" alt="Claude Session Manager: open folders list their sessions with their own status; the closed Research and Mobile app folders roll up what's inside them as a spinner and 1 needs you"></p>
 
 <p align="center"><i>The picture uses made-up folders and sessions.</i></p>
 
@@ -19,7 +19,7 @@ A side panel for the <a href="https://herdr.dev">Herdr</a> app: colour-coded fol
 ## Features
 
 - **Your own folders.** Nest them up to five deep and give each a colour. A thin line in the folder's colour runs down everything inside it, so you can tell where a session belongs at any depth.
-- **Status you can scan.** A spinner while a session works, a yellow dot when it needs you, green when it's done. Folders roll it up: a spinner if anything inside is working, "1 needs you" if something is waiting.
+- **Status you can scan.** A spinner while a session works, a yellow dot when it needs you, green when it's done. Close a folder and it rolls up everything inside it, subfolders included: a spinner if anything is working, "1 needs you" if something is waiting. Open folders stay quiet, since their sessions show their own status.
 - **New sessions where they belong.** Press **+** on any folder, name the session and pick where it starts. The path box autocompletes, and **Choose…** opens your system's folder picker. Give a folder a location and sessions started there file themselves into it.
 - **One tab per session.** Click a session to open it in its own Herdr tab, or jump back to it if it's already open.
 - **Drag and drop.** Move sessions between folders. Reorder folders, or drop one into another.
@@ -43,7 +43,10 @@ cp -R claude-session-manager/mods/claude-session-manager ~/.config/herdr-app/mod
 
 Herdr docks the panel on the right the first time it sees it. **Claude Session Manager** in the command palette opens it in a window too.
 
-To remove it, delete `~/.config/herdr-app/mods/claude-session-manager`.
+To remove it:
+
+1. Delete `~/.config/herdr-app/mods/claude-session-manager`, and `~/.config/herdr-app/claude-session-manager.json` if you made one.
+2. Take its block (`"mod": "claude-session-manager"`) out of your layout in `~/.config/herdr-app/layouts/`, or ask Herdr's agent to. Deleting the folder alone leaves the panel's column in your layout.
 
 ## Using it
 

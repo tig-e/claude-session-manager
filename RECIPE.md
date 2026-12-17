@@ -21,9 +21,10 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
     - A 16px column with a chevron (13px, `muted`): right when closed, down when open.
     - A filled folder icon in the folder's colour (18px at the top level, 16px below), drawn open when the folder is expanded.
     - The name: 15.6px semibold at the top level, 14.8px medium below, in `foreground`.
-    - Status after the name:
-      - a braille spinner if any session inside is working;
-      - a 7px `#ffc53d` dot with "N needs you" (12.8px, same yellow) if any session inside is waiting.
+    - Status after the name, **only while the folder is closed**, rolled up from every session at any depth inside it:
+      - a braille spinner if any of them is working;
+      - a 7px `#ffc53d` dot with "N needs you" (12.8px, same yellow) if any of them is waiting.
+    - An open folder shows nothing after its name: its rows show their own status. So each status shows exactly once, on the nearest visible row: an open folder with a closed subfolder puts the roll-up on the subfolder; a closed folder covers everything below it, whatever its subfolders' own fold state.
   - **Session row:** 46px.
     - The spine columns, including its own folder's colour.
     - A 2px bar, 28px tall: the folder colour when this session's tab is the active tab, otherwise transparent.
@@ -49,14 +50,14 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
 | Status | When | Shown as |
 |---|---|---|
 | working | Claude is running | spinner |
-| blocked | Claude needs the person | yellow dot; folders say "N needs you" |
+| blocked | Claude needs the person | yellow dot; closed folders say "N needs you" |
 | done / idle | Claude has finished or is waiting quietly | green dot |
 
 - A background session's status comes from its job file. It is blocked if `needs` is set or `tempo` is `blocked`, and working only while `tempo` is `active`. A `state` of "working" with an idle tempo counts as idle.
 - Herdr's own agent status for the session's terminal wins when it's more urgent.
 
 **Folders.**
-- Clicking a folder row folds or unfolds it. Folds are remembered.
+- Clicking a folder row folds or unfolds it. Folds are remembered. Folding moves the roll-up onto the folder; unfolding hands it back to the rows inside.
 - Double-clicking opens the folder's edit dialog.
 - Hovering shows two 26px buttons on the right:
   - `+`: New session.
@@ -163,6 +164,7 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
 ## Done when
 
 - The panel lists the same background sessions as `claude agents`, each with the right status dot, and a working one shows the spinner.
+- An open folder shows no status after its name. Closing it shows a spinner if any session inside it (at any depth) is working and "N needs you" if any is waiting; reopening it hides them again.
 - A new folder appears with its colour. A subfolder inherits it, and the spine shows both colours.
 - **+** on a folder asks for a name and location, the location box suggests folders as you type, and Start opens a tab that ends attached to a new session. That session appears under the folder.
 - Clicking a session switches to its tab, and clicking again from another tab comes back without opening a second tab.
