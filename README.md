@@ -9,7 +9,7 @@ A side panel for the <a href="https://herdr.dev">Herdr</a> app: colour-coded fol
   <img src="https://img.shields.io/badge/macOS%20%7C%20Linux-7c8aa5?style=for-the-badge&labelColor=000000" alt="macOS and Linux">
 </p>
 
-<p align="center"><img src="preview.png" alt="Claude Session Manager: open folders list their sessions with their own status; the closed Research and Mobile app folders roll up what's inside them as a spinner and 1 needs you"></p>
+<p align="center"><img src="preview.png" alt="Claude Session Manager: a shelf of colour-coded binders, one per folder, with what needs you on each spine, and a sheet pulled out listing sessions and Claude's task list"></p>
 
 <p align="center"><i>The picture uses made-up folders and sessions.</i></p>
 
