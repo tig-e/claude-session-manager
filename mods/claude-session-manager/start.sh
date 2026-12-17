@@ -2,7 +2,8 @@
 # Claude Session Manager: starts or opens a Claude Code session in a new Herdr tab.
 #   start.sh new    <config-dir> <claude-command> <background|interactive> <location> <name> <name-as-json>
 #   start.sh attach <config-dir> <claude-command> <job-id>
-#   start.sh remove <config-dir> <claude-command> <job-id>   stop it and take it off Claude's list
+#   start.sh remove <config-dir> <claude-command> <job-id> [--discard-unpushed <value>]
+#                                                       stop it and take it off Claude's list
 what=$1 cfg=$2 cmd=$3
 shift 3
 fail() { printf '\n%s\nPress Enter to close.' "$1"; read -r _; exit 1; }
@@ -31,7 +32,7 @@ find_job() {
 
 case $what in
   attach) clear_screen; exec "$claude" attach "$1" ;;
-  remove) "$claude" stop "$1" >/dev/null 2>&1; exec "$claude" rm "$1" ;;
+  remove) "$claude" stop "$1" >/dev/null 2>&1; exec "$claude" rm "$@" ;;
   new)
     how=$1 where=$2 name=$3 json=$4
     cd "$where" 2>/dev/null || fail "Can't open $where."

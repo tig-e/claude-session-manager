@@ -831,12 +831,24 @@ export default class ClaudeSessionManager extends View {
 
   // Removing a session: its tab closes, a background one is stopped and taken off Claude's list
   // (its conversation stays, for `claude --resume`), an interactive one's Claude is ended.
-  async removeSession(m) {
+  // `claude rm` refuses (and exits non-zero) when the session's worktree has commits on no remote;
+  // `discard` is the value it offers to go ahead anyway, passed back once the person agrees.
+  async removeSession(m, discard) {
     const look = this.snapshot();
     const term = this.openIn({ pid: m.pid, jobId: m.jobId }, look);
     if (term) await hc(["kill", term.address]).catch(() => {});
     if (m.kind === "bg" && m.jobId) {
-      await exec("/bin/sh", [START, "remove", m.configDir, SETTINGS.claudeCommand, m.jobId], { timeout: 30_000 });
+      const r = await exec("/bin/sh", [START, "remove", m.configDir, SETTINGS.claudeCommand, m.jobId,
+        ...(discard ? ["--discard-unpushed", discard] : [])], { timeout: 30_000 });
+      if (r.code !== 0) {
+        const said = `${r.stdout}\n${r.stderr}`;
+        const n = said.match(/(\d+) unpushed commits?/)?.[1];
+        const e = new Error(n
+          ? `Kept: its worktree has ${n} commit${n === "1" ? "" : "s"} on no remote. Push ${n === "1" ? "it" : "them"} first, or discard and remove.`
+          : `Claude didn't remove it: ${said.trim().split("\n").pop().slice(0, 160)}`);
+        e.discard = said.match(/--discard-unpushed (\S+)/)?.[1] ?? null;
+        throw e;
+      }
     } else if (!term && m.pid) {
       await exec("kill", [String(m.pid)]);
     }
@@ -852,17 +864,19 @@ export default class ClaudeSessionManager extends View {
       .child(text);
     const remove = (_e, cx) => {
       if (this.busy) return;
+      const discard = this.discard;
       this.busy = true;
       this.problem = null;
+      this.discard = null;
       cx.notify();
       cx.spawn(async (cx) => {
         try {
-          await this.removeSession(m);
+          await this.removeSession(m, discard);
           closeOverlay(p.overlay);
         } catch (e) {
           this.busy = false;
-          const said = String(e?.stderr || e?.stdout || e?.message || e).trim().split("\n").pop();
-          this.problem = `Claude didn't remove it: ${said.slice(0, 160)}`;
+          this.problem = String(e?.message ?? e);
+          this.discard = e?.discard ?? null;
           cx.notify();
         }
       });
@@ -882,7 +896,7 @@ export default class ClaudeSessionManager extends View {
       .child(div().flex_1().min_h(18))
       .child(h_flex().gap(8).justify_end()
         .child(button("rm-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
-        .child(button("rm-ok", this.busy ? "Removing…" : "Remove", true, remove)));
+        .child(button("rm-ok", this.busy ? "Removing…" : this.discard ? "Discard and remove" : "Remove", true, remove)));
   }
 
   // A session's "Move to" list.
