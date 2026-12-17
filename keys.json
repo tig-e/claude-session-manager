@@ -1,0 +1,5 @@
+{
+  "global": {
+    "cmd-alt-j": "claude-session-manager.next"
+  }
+}

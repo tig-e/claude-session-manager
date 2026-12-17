@@ -29,17 +29,23 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
     - The spine columns, including its own folder's colour.
     - A 2px bar, 28px tall: the folder colour when this session's tab is the active tab, otherwise transparent.
     - A 16px status column.
-    - The name, 14.8px medium `foreground`.
+    - The name, 14.8px medium `foreground` (semibold while unread).
     - Under the name, one line at 12.8px `muted`: Claude's current detail (what it's doing, or what it needs), else its working folder if that isn't home.
     - The row background is `selected` when its tab is active.
-  - **Running subagent rows** (24px) under their session: a spinner, the agent type in `muted` and its description, indented 30px past the spine. Finished subagents aren't shown.
+  - **Task chip** on a session with a task list, right of the name: a 11px chevron and `done/total` at 12.5px, `muted` (`#5fd35f` when all done).
+- **Task rows** (22px) under the session when its list is shown, indented 30px past the spine, up to 8 then "N more":
+  - Done: a 12px `check.svg` in `dim`, text `dim` and struck through.
+  - In progress: a spinner while the session works (showing the task's `activeForm`), else a 7px `accent` dot; text `foreground`.
+  - To do: a 7px hollow circle in `muted`; text `muted`.
+- **Running subagent rows** (24px) under their session: a spinner, the agent type in `muted` and its description, indented 30px past the spine. Finished subagents aren't shown.
   - **Ghost row** in an open folder with no sessions or subfolders: a `+` and "New session" at 13.8px in `dim`, turning `foreground` on hover.
 - **Unsorted.** A 1px `border` divider, then a row like a top-level folder with a `muted` tray icon and "Unsorted" (configurable). Under it, sessions that no folder holds, with a neutral `#7c8aa5` spine.
 
 **Status column:**
 - Working: braille frames `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏` every 80ms in `working`, 17px.
 - Waiting for you: a 9px `#ffc53d` dot.
-- Idle or done: a 9px `#5fd35f` dot.
+- Idle or done: a 9px `#5fd35f` dot. Unread, the same dot inside a 16px ring (2px border, `#5fd35f` at alpha `66`).
+- A closed folder's roll-up adds a `#5fd35f` dot and "N new" for unread sessions inside it.
 
 **Default folder colours:** `#ff3d4c #ff8a3d #ffc53d #90f14b #2ee6d6 #3da8ff #c56bff #f472b6 #7c8aa5`. A folder with no colour uses its nearest parent's. A top-level folder with no colour is `#7c8aa5`.
 
@@ -55,6 +61,12 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
 
 - A background session's status comes from its job file. It is blocked if `needs` is set or `tempo` is `blocked`, and working only while `tempo` is `active`. A `state` of "working" with an idle tempo counts as idle.
 - Herdr's own agent status for the session's terminal wins when it's more urgent.
+
+**Unread.** On each poll, a session that's now idle or done becomes unread if it was working at the last poll, its `updatedAt` moved on, or it's new since the panel loaded, as long as its tab isn't the active one. Opening it (its tab becomes active, or the panel opens it) or it working again clears the mark. Kept in shared state, so it survives restarts. The session menu has Mark as read / Mark as unread.
+
+**Jump.** `claude-session-manager.next` (⌘⌥J in `keys.json`, and a palette entry) goes to the next session waiting for you, then the next unread one, in panel order, starting after the session whose tab is active and wrapping round. It opens any folded folders above it. With none, a toast: "Nothing needs you".
+
+**Task list.** Shown under the session whose tab is active, unless you closed it with its chip; any other session's list opens with its chip. Both choices are remembered (`localStorage` `open` and `shut`).
 
 **Folders.**
 - Clicking a folder row folds or unfolds it. Folds are remembered. Folding moves the roll-up onto the folder; unfolding hands it back to the rows inside.
@@ -112,7 +124,8 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
 
 - **Files:** one mod, `mods/claude-session-manager/`:
   - `main.js`
-  - `mod.json` (`place: right`, `size: 440`, a palette entry)
+  - `mod.json` (`place: right`, `size: 440`, two palette entries)
+  - `keys.json` beside `mods/`: `{"global": {"cmd-alt-j": "claude-session-manager.next"}}`
   - `start.sh`
   - icons `folder.svg`, `folder-open.svg`, `more.svg`, `tray.svg`
 - **Shipped mod art:** `workspace-chrome` icons (chevrons, plus, folder-plus, settings, folder, check) and `pane/close.svg`.
@@ -129,15 +142,17 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
     - `names` (panel names)
     - `recent`
     - `renames`
+    - `unread`
   - `localStorage`: `folded` and `open`.
 - **Settings:** defaults in `main.js`, overridden by `~/.config/herdr-app/claude-session-manager.json` (read on each poll). The gear writes that file from the defaults if it's missing and opens it with `${EDITOR:-nano}` in a new tab.
 - **Reads, for each folder in `claudeConfigDirs`:**
   - `jobs/<id>/state.json`: `name`, `state`, `tempo`, `needs`, `detail`, `sessionId`, `cwd`, `originCwd`, `createdAt`, `updatedAt`.
   - `sessions/<pid>.json`: `kind: interactive`, skipping `parkedJobId`, kept only while `ps` shows the pid.
+  - `tasks/<sessionId>/<n>.json` (`subject`, `activeForm`, `status`), else `todos/<sessionId>-agent-<sessionId>.json` (`content`, `activeForm`, `status`).
   - `projects/<cwd with non-alphanumerics as ->/<sessionId>/subagents/*.meta.json`.
 - **`herdr` calls:**
   - `terminals()`, `agents()`, `spaces()`, `theme()`, `window()`, `checking()`.
-  - `shared`/`setShared`, `openOverlay`/`closeOverlay`, `props()`.
+  - `shared`/`setShared`, `openOverlay`/`closeOverlay`, `props()`, `nextCommand()` for the jump, `notify()` for its toast.
   - `run("tab.new" | "tab.select" | "terminal.keep")`.
   - `hc(["run", "read", "send", "kill"])`.
   - `exec("ps" | "sleep")`, `pickFolder`, `appHome()` for its own paths.
@@ -172,3 +187,6 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
 - Remove folder is greyed out with a tooltip while the folder has anything in it, and works when it's empty.
 - Renaming an idle session changes its name in `claude agents` within a few seconds.
 - Editing `~/.config/herdr-app/claude-session-manager.json` changes the panel without touching the mod folder.
+- A background session that finishes while you're on another tab shows the ringed dot, and a closed folder holding it says "1 new"; opening it clears both.
+- ⌘⌥J goes to a waiting session, then an unread one; with neither, a "Nothing needs you" toast.
+- The session you're on shows its task list; a done task is ticked and struck through.

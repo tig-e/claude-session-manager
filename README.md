@@ -19,7 +19,10 @@ A side panel for the <a href="https://herdr.dev">Herdr</a> app: colour-coded fol
 ## Features
 
 - **Your own folders.** Nest them up to five deep and give each a colour. A thin line in the folder's colour runs down everything inside it, so you can tell where a session belongs at any depth.
-- **Status you can scan.** A spinner while a session works, a yellow dot when it needs you, green when it's done. Close a folder and it rolls up everything inside it, subfolders included: a spinner if anything is working, "1 needs you" if something is waiting. Open folders stay quiet, since their sessions show their own status.
+- **Status you can scan.** A spinner while a session works, a yellow dot when it needs you, green when it's done. Close a folder and it rolls up everything inside it, subfolders included: a spinner if anything is working, "1 needs you" if something is waiting, "1 new" if something finished that you haven't seen. Open folders stay quiet, since their sessions show their own status.
+- **Unread marks.** A session that finishes while you're elsewhere gets a ringed dot and a bold name until you open it.
+- **Jump to what needs you.** <kbd>⌘</kbd><kbd>⌥</kbd><kbd>J</kbd> goes to the next session waiting for you, then the next unread one.
+- **Claude's task list.** The session you're on shows its tasks underneath. Any other session with tasks has a count (`2/5`) you can click to open its list.
 - **New sessions where they belong.** Press **+** on any folder, name the session and pick where it starts. The path box autocompletes, and **Choose…** opens your system's folder picker. Give a folder a location and sessions started there file themselves into it.
 - **One tab per session.** Click a session to open it in its own Herdr tab, or jump back to it if it's already open.
 - **Drag and drop.** Move sessions between folders. Reorder folders, or drop one into another.
@@ -43,10 +46,13 @@ cp -R claude-session-manager/mods/claude-session-manager ~/.config/herdr-app/mod
 
 Herdr docks the panel on the right the first time it sees it. **Claude Session Manager** in the command palette opens it in a window too.
 
+For the jump shortcut, add the key from [`keys.json`](keys.json) to `~/.config/herdr-app/keys.json` (the agent does this for you). Or use **Go to next session that needs you** in the command palette.
+
 To remove it:
 
 1. Delete `~/.config/herdr-app/mods/claude-session-manager`, and `~/.config/herdr-app/claude-session-manager.json` if you made one.
 2. Take its block (`"mod": "claude-session-manager"`) out of your layout in `~/.config/herdr-app/layouts/`, or ask Herdr's agent to. Deleting the folder alone leaves the panel's column in your layout.
+3. Take `cmd-alt-j` out of `~/.config/herdr-app/keys.json` if you added it.
 
 ## Using it
 
@@ -58,7 +64,9 @@ To remove it:
 | Double-click a folder | Edit its name, colour and location |
 | Click a session | Open its tab |
 | Double-click a session | Rename it |
-| Right-click a session (or **…**) | Rename, or move it to another folder |
+| Right-click a session (or **…**) | Rename, mark as read or unread, or move it to another folder |
+| Click a session's task count (`2/5`) | Show or hide its task list |
+| <kbd>⌘</kbd><kbd>⌥</kbd><kbd>J</kbd> | Go to the next session that needs you, then the next unread one |
 | Drag a session onto a folder | Move it there |
 | Drag a folder onto the middle of another | Put it inside |
 | Drag a folder onto the top edge of another | Put it above |

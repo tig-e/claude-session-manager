@@ -10,6 +10,11 @@
         "name": "claude-session-manager"
       },
       "words": "claude session manager agents folders"
+    },
+    {
+      "title": "Go to next session that needs you",
+      "command": "claude-session-manager.next",
+      "words": "claude jump next waiting unread session"
     }
   ]
 }

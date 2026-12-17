@@ -10,6 +10,7 @@
 //   jobs/<id>/state.json                              background sessions (what agent view lists)
 //   sessions/<pid>.json                               interactive sessions
 //   projects/<cwd>/<session>/subagents/*.meta.json    each session's subagents
+//   tasks/<session>/<n>.json (or todos/<session>-agent-<session>.json)   its task list
 // Keeps its state in shared("claude-session-manager"):
 //   folders   [{ id, name, parent, color, path, order }]
 //   assigned  { "job:<id>" | "sid:<sessionId>": folderId | "__unsorted__" }
@@ -17,12 +18,13 @@
 //   names     { key: name }                    names given here, until Claude has them
 //   renames   [{ key, name, at, tries, next }] /rename commands still to send
 //   recent    [path]                           recent start locations
+//   unread    { key: true }                    finished while you were elsewhere
 // Your settings: ~/.config/herdr-app/claude-session-manager.json (made by the gear button).
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Popup } from "gpui-base";
 import * as fs from "fs/promises";
-import { exec, hc, home, appHome, pickFolder, spaces, checking, terminals, agents, run, theme, shared, setShared, openOverlay, closeOverlay, props, window } from "herdr";
+import { exec, hc, home, appHome, pickFolder, spaces, checking, terminals, agents, run, theme, shared, setShared, openOverlay, closeOverlay, props, window, nextCommand, notify } from "herdr";
 
 const KEY = "claude-session-manager";
 const START = `${appHome()}/mods/${KEY}/start.sh`;
@@ -113,6 +115,7 @@ function data() {
     names: d.names && typeof d.names === "object" ? d.names : {},
     recent: Array.isArray(d.recent) ? d.recent : [],
     renames: Array.isArray(d.renames) ? d.renames : [],
+    unread: d.unread && typeof d.unread === "object" ? d.unread : {},
   };
 }
 const save = (fn) => setShared(KEY, fn(data()));
@@ -167,6 +170,11 @@ const finishRename = (key, keepName = false) => save((d) => {
 });
 // Whether Claude's prompt (❯) is on screen, i.e. it's ready for input.
 const showsPrompt = (screen) => String(screen ?? "").split("\n").slice(-60).some((line) => /^\s*❯/.test(line));
+const setUnread = (changes) => save((d) => {
+  const unread = { ...d.unread };
+  for (const [key, on] of Object.entries(changes)) { if (on) unread[key] = true; else delete unread[key]; }
+  return { ...d, unread };
+});
 const addRecent = (path) => save((d) => ({ ...d, recent: [path, ...d.recent.filter((x) => x !== path)].slice(0, 8) }));
 
 // How many levels of folders hang below this one (0 for none).
@@ -231,6 +239,20 @@ async function subagents(configDir, sessionId, cwds) {
   return [];
 }
 
+// A session's task list: Claude's tasks (TaskCreate), else its older todo list (TodoWrite).
+async function taskList(configDir, sessionId) {
+  const dir = `${configDir}/tasks/${sessionId}`;
+  const files = (await list(dir)).filter((f) => /^\d+\.json$/.test(f)).sort((a, b) => parseInt(a) - parseInt(b));
+  const tasks = [];
+  for (const f of files) {
+    const t = await readJson(`${dir}/${f}`);
+    if (t?.subject && t.status !== "deleted") tasks.push({ text: t.subject, doing: t.activeForm ?? null, status: t.status });
+  }
+  if (tasks.length) return tasks;
+  const todos = await readJson(`${configDir}/todos/${sessionId}-agent-${sessionId}.json`);
+  return Array.isArray(todos) ? todos.filter((t) => t?.content).map((t) => ({ text: t.content, doing: t.activeForm ?? null, status: t.status })) : [];
+}
+
 async function loadSessions() {
   const out = [];
   const interactive = [];
@@ -251,6 +273,7 @@ async function loadSessions() {
         createdAt: time(j.createdAt), activeAt: time(j.updatedAt) || time(j.createdAt),
         // Only running subagents are shown, and only a busy session has any.
         subs: status === "working" || status === "blocked" ? await subagents(dir, j.sessionId, [j.cwd, j.originCwd]) : [],
+        tasks: await taskList(dir, j.sessionId),
       });
     }
     for (const f of await list(`${dir}/sessions`)) {
@@ -276,6 +299,7 @@ async function loadSessions() {
         status, detail: null, intent: null, cwd: s.cwd ?? null,
         createdAt: time(s.startedAt), activeAt: time(s.startedAt),
         subs: status === "working" || status === "blocked" ? await subagents(s.configDir, s.sessionId, [s.cwd]) : [],
+        tasks: await taskList(s.configDir, s.sessionId),
       });
     }
   }
@@ -313,8 +337,19 @@ export default class ClaudeSessionManager extends View {
     this.dragged = false;
     try { this.folded = new Set(JSON.parse(localStorage.getItem("folded") ?? "[]")); } catch { this.folded = new Set(); }
     try { this.open = new Set(JSON.parse(localStorage.getItem("open") ?? "[]")); } catch { this.open = new Set(); }
+    try { this.shut = new Set(JSON.parse(localStorage.getItem("shut") ?? "[]")); } catch { this.shut = new Set(); }
+    this.seen = new Map(); // each session's status at the last refresh, to spot one finishing
     this.refresh(cx);
     if (checking()) return;
+    // Key and palette commands: "next" jumps to the next session that needs you.
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        const name = typeof c === "string" ? c : c?.name ?? c?.command ?? "";
+        if (String(name).endsWith("next")) this.jumpNext();
+        cx.notify();
+      }
+    });
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
       this.refresh(cx);
@@ -423,6 +458,7 @@ export default class ClaudeSessionManager extends View {
         await loadSettings();
         this.sessions = await loadSessions();
         settlePending(this.sessions);
+        if (!props()?.menu) this.noteFinished();
         this.processRenames().catch(() => { this.renaming = false; });
         this.loaded = true;
         this.error = null;
@@ -480,6 +516,70 @@ export default class ClaudeSessionManager extends View {
     }
   }
 
+  // A session that stops working while you're not on its tab is unread; looking at it,
+  // or it starting again, clears that.
+  noteFinished() {
+    const d = data();
+    const look = this.snapshot();
+    const changes = {};
+    for (const s of this.sessions) {
+      const key = keyOf(s);
+      const now = this.statusOf(s, look);
+      const before = this.seen.get(key);
+      this.seen.set(key, { status: now, at: s.activeAt });
+      const term = this.openIn(s, look);
+      const viewing = Boolean(term) && look.tabByAddress.get(term.address) === look.activeTab;
+      const finished = now === "idle" || now === "done";
+      // Polls are 4s apart, so a short turn can start and end between two of them: count a
+      // finished session whose activity moved on, or a new one that's already finished, too.
+      const news = before ? before.status === "working" || s.activeAt > before.at : this.loaded;
+      if (viewing || now === "working") { if (d.unread[key]) changes[key] = false; }
+      else if (finished && news && !d.unread[key]) changes[key] = true;
+    }
+    // Forget sessions that are gone.
+    const live = new Set(this.sessions.map(keyOf));
+    if (this.sessions.length) for (const key of Object.keys(d.unread)) if (!live.has(key)) changes[key] = false;
+    if (Object.keys(changes).length) setUnread(changes);
+  }
+
+  // The sessions in the order the panel shows them (folded folders included).
+  inOrder(d, status) {
+    const rank = (s) => RANK[status.get(s)] ?? 0;
+    const byFolder = new Map();
+    for (const s of this.sessions) {
+      const f = folderOf(d, s) ?? UNSORTED;
+      if (!byFolder.has(f)) byFolder.set(f, []);
+      byFolder.get(f).push(s);
+    }
+    for (const list of byFolder.values()) list.sort((a, b) => rank(b) - rank(a) || b.activeAt - a.activeAt);
+    const out = [];
+    const walk = (parent) => childrenOf(d, parent).forEach((f) => { out.push(...(byFolder.get(f.id) ?? [])); walk(f.id); });
+    walk(null);
+    return { byFolder, all: [...out, ...(byFolder.get(UNSORTED) ?? [])] };
+  }
+
+  // Jumps to the next session waiting for you, then the next unread one, in panel order.
+  jumpNext() {
+    const d = data();
+    const look = this.snapshot();
+    const status = new Map(this.sessions.map((s) => [s, this.statusOf(s, look)]));
+    const { all } = this.inOrder(d, status);
+    const queue = [...all.filter((s) => status.get(s) === "blocked"), ...all.filter((s) => status.get(s) !== "blocked" && d.unread[keyOf(s)])];
+    if (!queue.length) {
+      notify({ title: "Nothing needs you", body: "No session is waiting for you or has news you haven't seen.", timeout: 2500 });
+      return;
+    }
+    const current = queue.findIndex((s) => {
+      const term = this.openIn(s, look);
+      return term && look.tabByAddress.get(term.address) === look.activeTab;
+    });
+    const target = queue[(current + 1) % queue.length];
+    // Open the folders it's in, so its row is in view.
+    const f = byId(d, folderOf(d, target));
+    for (const x of f ? ancestors(d, f) : [{ id: UNSORTED }]) if (this.folded.has(x.id)) this.toggle(this.folded, x.id, "folded");
+    this.go(target);
+  }
+
   toggle(set, key, store) {
     if (set.has(key)) set.delete(key); else set.add(key);
     localStorage.setItem(store, JSON.stringify([...set]));
@@ -521,6 +621,7 @@ export default class ClaudeSessionManager extends View {
 
   // Each session gets its own tab: switch to it, or open it the first time.
   go(s) {
+    if (data().unread[keyOf(s)]) setUnread({ [keyOf(s)]: false });
     const look = this.snapshot();
     const open = this.openIn(s, look);
     if (open) {
@@ -707,6 +808,7 @@ export default class ClaudeSessionManager extends View {
     const n = data().folders.length + 2;
     return v_flex().id("smenu").w_full().p(5).bg(t.popover)
       .child(this.menuItem(t, p, "sm-rename", "Rename…", () => this.renameDialog(m.key, m.name)))
+      .child(this.menuItem(t, p, "sm-unread", m.unread ? "Mark as read" : "Mark as unread", () => setUnread({ [m.key]: !m.unread })))
       .child(this.menuItem(t, p, "sm-move", "Move to…", () => openOverlay({ mod: KEY, kind: "popup", width: 260,
         height: Math.min(520, 50 + n * 32), props: { pick: { jobId: m.jobId, sessionId: m.sessionId, cwd: m.cwd } } })));
   }
@@ -736,23 +838,30 @@ export default class ClaudeSessionManager extends View {
   // everything inside it. Actions show on hover (and on right-click). Only a closed folder shows a
   // roll-up, so each session's status shows once: on its own row, or on the closed folder hiding it.
 
-  dot(t, status, size = 8) {
+  dot(t, status, size = 8, unread = false) {
     // Braille frames read crisp at any rate; a turning svg is capped near 30 fps.
     if (status === "working") return div().w(16).flex_none().flex().justify_center().text_size(17).line_height(1).text_color(t.working)
       .frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 80);
-    // Idle or done: green. Waiting for you: yellow.
-    return div().w(16).flex_none().flex().justify_center()
-      .child(div().size(size).rounded(size / 2).bg(status === "blocked" ? YELLOW : GREEN));
+    // Waiting for you: yellow. Idle or done: green, ringed until you've looked at it.
+    const dot = div().size(size).rounded(size / 2).bg(status === "blocked" ? YELLOW : GREEN);
+    return div().w(16).flex_none().flex().justify_center().items_center()
+      .child(unread && status !== "blocked"
+        ? div().size(size + 7).rounded((size + 7) / 2).border_2().border_color(tint(GREEN, "66")).flex().items_center().justify_center().child(dot)
+        : dot);
   }
   // A closed folder's (or Unsorted's) roll-up of everything inside it, subfolders included: a
-  // spinner while anything works, and how many need you. Pass no statuses for an open one.
-  rollup(t, el, statuses) {
+  // spinner while anything works, how many need you, and how many finished that you haven't
+  // seen. Pass no sessions for an open one.
+  rollup(t, el, members, v) {
+    const statuses = members.map((s) => v.status.get(s));
     const waiting = statuses.filter((x) => x === "blocked").length;
+    const fresh = members.filter((s) => v.d.unread[keyOf(s)] && v.status.get(s) !== "blocked" && v.status.get(s) !== "working").length;
+    const badge = (color, text) => h_flex().flex_none().gap(5).items_center().text_size(12.8).text_color(color)
+      .child(div().size(7).rounded(4).bg(color)).child(text);
     return el
       .when(statuses.includes("working"), (el) => el.child(this.dot(t, "working")))
-      .when(waiting > 0, (el) => el.child(h_flex().flex_none().gap(5).items_center().text_size(12.8).text_color(YELLOW)
-        .child(div().size(7).rounded(4).bg(YELLOW))
-        .child(`${waiting} ${plural(waiting, "needs", "need")} you`)));
+      .when(waiting > 0, (el) => el.child(badge(YELLOW, `${waiting} ${plural(waiting, "needs", "need")} you`)))
+      .when(fresh > 0, (el) => el.child(badge(GREEN, `${fresh} new`)));
   }
   // Claude's status, unless Herdr sees something more urgent in the session's terminal.
   statusOf(s, look) {
@@ -843,22 +952,56 @@ export default class ClaudeSessionManager extends View {
     const key = keyOf(s);
     const lifted = this.drag?.moved && this.drag.kind === "session" && this.drag.key === key;
     const on = Boolean(term) && v.look.tabByAddress.get(term.address) === v.look.activeTab;
+    const unread = Boolean(v.d.unread[key]) && status !== "working";
+    // Its task list: shown under the session you're on, or one you've opened by its count.
+    const tasks = s.tasks ?? [];
+    const done = tasks.filter((x) => x.status === "completed").length;
+    const showTasks = tasks.length > 0 && (this.open.has(key) || (on && !this.shut.has(key)));
+    const toggleTasks = (cx) => {
+      if (showTasks) { this.open.delete(key); if (on) this.shut.add(key); }
+      else { this.open.add(key); this.shut.delete(key); }
+      localStorage.setItem("open", JSON.stringify([...this.open]));
+      localStorage.setItem("shut", JSON.stringify([...this.shut]));
+      cx.notify();
+    };
     const line = s.detail ?? (s.cwd && s.cwd !== home() ? shortPath(s.cwd) : null);
     const tip = [
+      unread ? "Finished while you were elsewhere" : null,
       s.cwd ? `Started in ${shortPath(s.cwd)}` : null,
       configDirs().length > 1 ? `Profile ${s.configDir.split("/").pop()}` : null,
       "Double-click to rename",
     ].filter(Boolean).join("\n");
     const menu = (_e, cx) => {
       cx?.stop_propagation?.();
-      openOverlay({ mod: KEY, kind: "popup", width: 200, height: 86,
-        props: { sessionMenu: { key, jobId: s.jobId, sessionId: s.sessionId, cwd: s.cwd, name } } });
+      openOverlay({ mod: KEY, kind: "popup", width: 210, height: 120,
+        props: { sessionMenu: { key, jobId: s.jobId, sessionId: s.sessionId, cwd: s.cwd, name, unread } } });
     };
     const sub = (a) => h_flex().w_full().h(24).items_center().children(this.rails(spine))
       .child(h_flex().flex_1().min_w(0).gap(6).items_center().pl(30).text_size(13.2)
         .child(this.dot(t, "working"))
         .child(div().flex_none().text_color(t.muted).child(a.type))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(a.description)));
+    const mark = (x) => div().w(16).flex_none().flex().justify_center().items_center()
+      .child(x.status === "completed" ? svg("mods/workspace-chrome/check.svg").size(12).text_color(t.dim)
+        : x.status === "in_progress" && status === "working" ? div().text_size(14).line_height(1).text_color(t.working)
+          .frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 80)
+        : x.status === "in_progress" ? div().size(7).rounded(4).bg(t.accent)
+        : div().size(7).rounded(4).border_1().border_color(t.muted));
+    const task = (x) => h_flex().w_full().h(22).items_center().children(this.rails(spine))
+      .child(h_flex().flex_1().min_w(0).gap(6).items_center().pl(30).pr(8).text_size(13.2)
+        .child(mark(x))
+        .child(div().flex_1().min_w(0).truncate()
+          .text_color(x.status === "completed" ? t.dim : x.status === "in_progress" ? t.foreground : t.muted)
+          .when(x.status === "completed", (el) => el.line_through())
+          .child(x.status === "in_progress" && status === "working" && x.doing ? x.doing : x.text)));
+    const more = tasks.length - 8;
+    const chip = h_flex().id(`tk-${key}`).h(22).px(6).gap(4).flex_none().items_center().rounded(6)
+      .text_size(12.5).text_color(done === tasks.length ? GREEN : t.muted).hover((x) => x.bg(t.raised)).cursor_pointer()
+      .tooltip(showTasks ? "Hide its tasks" : "Show its tasks")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); toggleTasks(cx); })
+      .child(svg(`mods/workspace-chrome/chevron-${showTasks ? "down" : "right"}.svg`).size(11))
+      .child(`${done}/${tasks.length}`);
     const row = h_flex().id(`s-${key}`).w_full().h(46).items_center().rounded(7)
       .when(!this.drag?.moved, (el) => el.hover((x) => x.bg(t.hover)))
       .when(on, (el) => el.bg(t.selected))
@@ -879,15 +1022,20 @@ export default class ClaudeSessionManager extends View {
       // The selection bar, in the folder's colour.
       .child(div().w(2).h(28).flex_none().rounded(1).bg(on ? color : "#00000000"))
       .child(h_flex().flex_1().min_w(0).h_full().pl(4).pr(8).gap(8).items_center()
-        .child(this.dot(t, status, 9))
+        .child(this.dot(t, status, 9, unread))
         .child(v_flex().flex_1().min_w(0)
-          .child(div().truncate().text_size(14.8).font_medium().text_color(t.foreground).child(name))
+          .child(div().truncate().text_size(14.8).text_color(t.foreground).child(name)
+            .when(unread, (el) => el.font_semibold()).when(!unread, (el) => el.font_medium()))
           .when(Boolean(line), (el) => el.child(div().truncate().text_size(12.8).text_color(t.muted).child(line))))
+        .when(tasks.length > 0, (el) => el.child(chip))
         .when(this.hover === `s-${key}` && !this.drag?.moved, (el) => el
           .child(this.iconButton(t, `sm-${key}`, `mods/${KEY}/more.svg`, "Rename, move to…", () => menu()))));
     const wrap = v_flex().id(`sw-${key}`).w_full().when(this.isOver(folder, "into"), (el) => el.bg(tint(color, "14") ?? t.hover));
     return this.target(wrap, folder)
       .child(this.hovering(row, `s-${key}`))
+      .when(showTasks, (el) => el.children(tasks.slice(0, 8).map(task))
+        .when(more > 0, (el) => el.child(h_flex().w_full().h(20).items_center().children(this.rails(spine))
+          .child(div().pl(52).text_size(12.5).text_color(t.dim).child(`${more} more`)))))
       .children(s.subs.filter((a) => !a.finished).map(sub));
   }
 
@@ -939,8 +1087,7 @@ export default class ClaudeSessionManager extends View {
       .child(div().w(INDENT).flex_none().flex().justify_center().text_color(t.muted)
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(13)))
       .child(svg(`mods/${KEY}/${folded ? "folder" : "folder-open"}.svg`).size(top ? 18 : 16).flex_none().text_color(color))
-      .child(this.rollup(t, h_flex().flex_1().min_w(0).pl(8).pr(4).gap(8).items_center().child(label),
-        folded ? members.map((s) => v.status.get(s)) : []))
+      .child(this.rollup(t, h_flex().flex_1().min_w(0).pl(8).pr(4).gap(8).items_center().child(label), folded ? members : [], v))
       .when(hovered, (el) => el.child(h_flex().pr(4).gap(2)
         .child(this.iconButton(t, `fn-${f.id}`, "mods/workspace-chrome/plus.svg", "New session", () => this.newSession(f.id), 16))
         .child(this.iconButton(t, `fm-${f.id}`, `mods/${KEY}/more.svg`, "Folder options", menu))))
@@ -974,8 +1121,7 @@ export default class ClaudeSessionManager extends View {
       .child(div().w(INDENT).flex_none().flex().justify_center().text_color(t.muted)
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(13)))
       .child(svg(`mods/${KEY}/tray.svg`).size(17).flex_none().text_color(t.muted))
-      .child(this.rollup(t, h_flex().flex_1().min_w(0).pl(8).gap(8).items_center().child(label),
-        folded ? unsorted.map((s) => v.status.get(s)) : []))
+      .child(this.rollup(t, h_flex().flex_1().min_w(0).pl(8).gap(8).items_center().child(label), folded ? unsorted : [], v))
       .when(hovered, (el) => el.child(h_flex().pr(4)
         .child(this.iconButton(t, "un-new", "mods/workspace-chrome/plus.svg", "New session", () => this.newSession(null), 16))));
     return this.target(this.hovering(row, "unsorted"), null);
@@ -1005,14 +1151,7 @@ export default class ClaudeSessionManager extends View {
     const d = data();
     const look = this.snapshot();
     const status = new Map(this.sessions.map((s) => [s, this.statusOf(s, look)]));
-    const order = (a, b) => (RANK[status.get(b)] ?? 0) - (RANK[status.get(a)] ?? 0) || b.activeAt - a.activeAt;
-    const inFolder = new Map();
-    for (const s of this.sessions) {
-      const f = folderOf(d, s) ?? UNSORTED;
-      if (!inFolder.has(f)) inFolder.set(f, []);
-      inFolder.get(f).push(s);
-    }
-    for (const list of inFolder.values()) list.sort(order);
+    const inFolder = this.inOrder(d, status).byFolder;
     // Every session at or below each folder, for its roll-up.
     const members = new Map();
     const gather = (id) => {
