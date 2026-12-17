@@ -105,6 +105,11 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
   - Otherwise it starts a hidden `claude attach` terminal (`hc run --bg --rm`). It waits up to 12s for the `❯` prompt, sends the command, waits 2.5s and kills the terminal.
 - Each attempt counts before it's made, and the next waits 15s. It gives up after 3 attempts or 30 minutes. When Claude's name matches, the panel drops its own copy.
 
+**Remove dialog** (440×236), from **Remove session…** at the foot of the session menu (in `blocked`, under a divider):
+- "Remove “name”?", a yellow "It's working right now: this stops it." if it is, and what happens.
+- Remove kills the session's terminal (`hc kill`), then for a background session runs `start.sh remove` (`claude stop <id>`, then `claude rm <id>`); an interactive session with no terminal gets `kill <pid>`. The conversation stays for `claude --resume`.
+- It then forgets the session's folder, name, unread mark and queued rename, and hides it for a minute (`gone`) so it leaves the panel at once. If Claude refuses, the dialog stays open with Claude's message.
+
 **Drag and drop** (5px threshold):
 - The dragged row fades to 40%. A label follows the pointer with a dot or folder icon, the name and where it will land: "into X", "above X", "below X", "to the top level", "to Unsorted" or "can't go here" in `blocked`.
 - Sessions drop into the folder under the pointer, or into Unsorted.
@@ -143,6 +148,7 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
     - `recent`
     - `renames`
     - `unread`
+    - `gone`
   - `localStorage`: `folded` and `open`.
 - **Settings:** defaults in `main.js`, overridden by `~/.config/herdr-app/claude-session-manager.json` (read on each poll). The gear writes that file from the defaults if it's missing and opens it with `${EDITOR:-nano}` in a new tab.
 - **Reads, for each folder in `claudeConfigDirs`:**
@@ -186,6 +192,7 @@ The panel is 440px wide, docked right, on the theme's `chrome` background. Top t
 - Dragging a folder onto the middle of another puts it inside. Dragging onto a top edge reorders it. Dragging it inside itself says "can't go here".
 - Remove folder is greyed out with a tooltip while the folder has anything in it, and works when it's empty.
 - Renaming an idle session changes its name in `claude agents` within a few seconds.
+- Remove session… on a background session closes its tab, and it leaves both the panel and `claude agents`.
 - Editing `~/.config/herdr-app/claude-session-manager.json` changes the panel without touching the mod folder.
 - A background session that finishes while you're on another tab shows the ringed dot, and a closed folder holding it says "1 new"; opening it clears both.
 - ⌘⌥J goes to a waiting session, then an unread one; with neither, a "Nothing needs you" toast.

@@ -26,6 +26,7 @@ A side panel for the <a href="https://herdr.dev">Herdr</a> app: colour-coded fol
 - **New sessions where they belong.** Press **+** on any folder, name the session and pick where it starts. The path box autocompletes, and **Choose…** opens your system's folder picker. Give a folder a location and sessions started there file themselves into it.
 - **One tab per session.** Click a session to open it in its own Herdr tab, or jump back to it if it's already open.
 - **Drag and drop.** Move sessions between folders. Reorder folders, or drop one into another.
+- **Remove when done.** Remove a session from its menu: its tab closes and it comes off Claude's list. The conversation is kept, so `claude --resume` can bring it back.
 - **Rename for real.** Double-click a session to rename it. The panel sends `/rename` once the session is idle, so Claude and agent view get the new name too.
 
 ## Requirements
@@ -64,7 +65,7 @@ To remove it:
 | Double-click a folder | Edit its name, colour and location |
 | Click a session | Open its tab |
 | Double-click a session | Rename it |
-| Right-click a session (or **…**) | Rename, mark as read or unread, or move it to another folder |
+| Right-click a session (or **…**) | Rename, mark as read or unread, move it to another folder, or remove it |
 | Click a session's task count (`2/5`) | Show or hide its task list |
 | <kbd>⌘</kbd><kbd>⌥</kbd><kbd>J</kbd> | Go to the next session that needs you, then the next unread one |
 | Drag a session onto a folder | Move it there |

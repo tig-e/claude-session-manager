@@ -19,6 +19,7 @@
 //   renames   [{ key, name, at, tries, next }] /rename commands still to send
 //   recent    [path]                           recent start locations
 //   unread    { key: true }                    finished while you were elsewhere
+//   gone      { key: time }                    just removed here, hidden until Claude's files catch up
 // Your settings: ~/.config/herdr-app/claude-session-manager.json (made by the gear button).
 
 import { View, div, svg } from "gpui-kit";
@@ -116,6 +117,7 @@ function data() {
     recent: Array.isArray(d.recent) ? d.recent : [],
     renames: Array.isArray(d.renames) ? d.renames : [],
     unread: d.unread && typeof d.unread === "object" ? d.unread : {},
+    gone: d.gone && typeof d.gone === "object" ? d.gone : {},
   };
 }
 const save = (fn) => setShared(KEY, fn(data()));
@@ -174,6 +176,14 @@ const setUnread = (changes) => save((d) => {
   const unread = { ...d.unread };
   for (const [key, on] of Object.entries(changes)) { if (on) unread[key] = true; else delete unread[key]; }
   return { ...d, unread };
+});
+// Forgets everything kept about a removed session, and hides it for a minute meanwhile.
+const forgetSession = (key) => save((d) => {
+  const drop = (o) => Object.fromEntries(Object.entries(o).filter(([k]) => k !== key));
+  const now = Date.now();
+  const gone = Object.fromEntries(Object.entries(d.gone).filter(([, at]) => now - at < 60_000));
+  return { ...d, assigned: drop(d.assigned), names: drop(d.names), unread: drop(d.unread),
+    renames: d.renames.filter((r) => r.key !== key), gone: { ...gone, [key]: now } };
 });
 const addRecent = (path) => save((d) => ({ ...d, recent: [path, ...d.recent.filter((x) => x !== path)].slice(0, 8) }));
 
@@ -330,6 +340,7 @@ export default class ClaudeSessionManager extends View {
     this.error = null;
     this.loaded = false;
     if (p.menu || p.pick || p.sessionMenu) return;
+    if (p.removeDialog) { this.handle = cx.focus_handle(); return; }
     if (p.folderDialog || p.sessionDialog || p.renameDialog) return this.initDialog(p, cx);
     this.drag = null;
     this.over = undefined;
@@ -456,7 +467,8 @@ export default class ClaudeSessionManager extends View {
     cx.spawn(async (cx) => {
       try {
         await loadSettings();
-        this.sessions = await loadSessions();
+        const gone = data().gone;
+        this.sessions = (await loadSessions()).filter((s) => !(Date.now() - (gone[keyOf(s)] ?? 0) < 60_000));
         settlePending(this.sessions);
         if (!props()?.menu) this.noteFinished();
         this.processRenames().catch(() => { this.renaming = false; });
@@ -810,7 +822,62 @@ export default class ClaudeSessionManager extends View {
       .child(this.menuItem(t, p, "sm-rename", "Rename…", () => this.renameDialog(m.key, m.name)))
       .child(this.menuItem(t, p, "sm-unread", m.unread ? "Mark as read" : "Mark as unread", () => setUnread({ [m.key]: !m.unread })))
       .child(this.menuItem(t, p, "sm-move", "Move to…", () => openOverlay({ mod: KEY, kind: "popup", width: 260,
-        height: Math.min(520, 50 + n * 32), props: { pick: { jobId: m.jobId, sessionId: m.sessionId, cwd: m.cwd } } })));
+        height: Math.min(520, 50 + n * 32), props: { pick: { jobId: m.jobId, sessionId: m.sessionId, cwd: m.cwd } } })))
+      .child(div().h(1).my(4).bg(t.border))
+      .child(this.menuItem(t, p, "sm-remove", "Remove session…", () => openOverlay({ mod: KEY, kind: "dialog", width: 440, height: 236,
+        props: { removeDialog: m } }), true));
+  }
+
+  // Removing a session: its tab closes, a background one is stopped and taken off Claude's list
+  // (its conversation stays, for `claude --resume`), an interactive one's Claude is ended.
+  async removeSession(m) {
+    const look = this.snapshot();
+    const term = this.openIn({ pid: m.pid, jobId: m.jobId }, look);
+    if (term) await hc(["kill", term.address]).catch(() => {});
+    if (m.kind === "bg" && m.jobId) {
+      await exec("/bin/sh", [START, "remove", m.configDir, SETTINGS.claudeCommand, m.jobId], { timeout: 30_000 });
+    } else if (!term && m.pid) {
+      await exec("kill", [String(m.pid)]);
+    }
+    forgetSession(m.key);
+  }
+
+  renderRemove(t, p) {
+    const m = p.removeDialog;
+    const button = (id, text, danger, action) => h_flex().id(id).h(38).px(14).items_center().rounded(8)
+      .border_1().border_color(danger ? t.blocked : t.input).bg(danger ? t.blocked : t.raised)
+      .text_color(danger ? "#ffffff" : t.foreground).text_size(15).cursor_pointer()
+      .when(!this.busy, (el) => el.hover((s) => s.opacity(0.88)).on_click(action)).when(Boolean(this.busy), (el) => el.opacity(0.6))
+      .child(text);
+    const remove = (_e, cx) => {
+      if (this.busy) return;
+      this.busy = true;
+      this.problem = null;
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          await this.removeSession(m);
+          closeOverlay(p.overlay);
+        } catch (e) {
+          this.busy = false;
+          const said = String(e?.stderr || e?.stdout || e?.message || e).trim().split("\n").pop();
+          this.problem = `Claude didn't remove it: ${said.slice(0, 160)}`;
+          cx.notify();
+        }
+      });
+    };
+    const what = m.kind === "bg"
+      ? "Its tab closes and it's taken off Claude's list. The conversation is kept: claude --resume can reopen it."
+      : "Claude is ended in its terminal. The conversation is kept: claude --resume can reopen it.";
+    return v_flex().id("remove").track_focus(this.handle).w_full().p(18).bg(t.popover).text_color(t.foreground)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(p.overlay); cx.stop_propagation(); } })
+      .child(div().text_size(18).font_semibold().truncate().child(`Remove “${m.name}”?`))
+      .when(m.status === "working", (el) => el.child(div().pt(8).text_size(14.4).text_color(YELLOW).child("It's working right now: this stops it.")))
+      .child(div().pt(8).text_size(14.4).text_color(t.muted).child(what))
+      .when(Boolean(this.problem), (el) => el.child(div().pt(8).text_size(13.8).text_color(t.blocked).child(this.problem)))
+      .child(h_flex().pt(18).gap(8).justify_end()
+        .child(button("rm-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
+        .child(button("rm-ok", this.busy ? "Removing…" : "Remove", true, remove)));
   }
 
   // A session's "Move to" list.
@@ -973,8 +1040,9 @@ export default class ClaudeSessionManager extends View {
     ].filter(Boolean).join("\n");
     const menu = (_e, cx) => {
       cx?.stop_propagation?.();
-      openOverlay({ mod: KEY, kind: "popup", width: 210, height: 120,
-        props: { sessionMenu: { key, jobId: s.jobId, sessionId: s.sessionId, cwd: s.cwd, name, unread } } });
+      openOverlay({ mod: KEY, kind: "popup", width: 210, height: 163,
+        props: { sessionMenu: { key, jobId: s.jobId, sessionId: s.sessionId, cwd: s.cwd, name, unread,
+          kind: s.kind, pid: s.pid, configDir: s.configDir, status } } });
     };
     const sub = (a) => h_flex().w_full().h(24).items_center().children(this.rails(spine))
       .child(h_flex().flex_1().min_w(0).gap(6).items_center().pl(30).text_size(13.2)
@@ -1145,6 +1213,7 @@ export default class ClaudeSessionManager extends View {
     if (p.menu) return this.renderMenu(t, p);
     if (p.pick) return this.renderPick(t, p);
     if (p.sessionMenu) return this.renderSessionMenu(t, p);
+    if (p.removeDialog) return this.renderRemove(t, p);
     if (p.folderDialog || p.sessionDialog || p.renameDialog) return this.renderDialog(t, p);
 
     // Everything the rows need, worked out once.
